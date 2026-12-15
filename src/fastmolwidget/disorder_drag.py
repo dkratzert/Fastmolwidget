@@ -64,7 +64,14 @@ its carbon" means physically.
 :class:`DensityGuide` samples a residual-density grid (trilinear
 interpolation) and its numerical gradient, so the moiety can be nudged
 towards a nearby density peak while it is dragged, and so the session can
-detect when it has settled onto one ("snapped").
+detect when it has settled onto one ("snapped").  Each nudge is a damped
+line-search step (:meth:`DensityGuide.ascent_step`) that never jumps past
+the peak - a fixed-length step overshoots the sharp peaks of heavy atoms and
+makes them flicker.  For a fragment without anchors the passive atoms' pull
+also shifts the fragment as a whole, by letting the grabbed atom drift up to
+:data:`FRAGMENT_DRIFT_MAX` from the cursor
+(:meth:`MoietyDragSession._update_drift`); otherwise its position - depth
+included - would be fixed by the cursor alone.
 
 :class:`MoietyDragSession` ties everything together and is the only object
 :mod:`molecule3D` needs to construct and drive.
@@ -102,6 +109,7 @@ __all__ = [
     'BREAKAWAY_DISTANCE',
     'DEFAULT_ISO_U',
     'DENSITY_GRADIENT_STEP',
+    'DENSITY_NUDGE_DAMPING',
     'HYDROGEN_ISO_U',
     'HYDROGEN_ISO_U',
     'DENSITY_NUDGE_STRENGTH',
@@ -162,6 +170,31 @@ DENSITY_GRADIENT_STEP: float = 0.1
 #: re-applies afterward so the fragment's own geometry is not destroyed by
 #: the nudge.
 DENSITY_NUDGE_STRENGTH: float = 0.15
+
+#: Fraction of the remaining distance to a density peak that one nudge may
+#: cover (see :meth:`DensityGuide.ascent_step`).  A fixed
+#: :data:`DENSITY_NUDGE_STRENGTH` step overshoots any peak sharper than about
+#: ``1 / DENSITY_NUDGE_STRENGTH`` e/Å⁵ - routine for a heavy atom such as Cl
+#: once its ADP is flattened - so the atom jumped back and forth across the
+#: maximum on every mouse move.  Capping the step at a fraction of the
+#: distance makes the approach monotonic instead; below ``1.0`` it is also
+#: damped, so mouse jitter is attenuated rather than amplified.
+DENSITY_NUDGE_DAMPING: float = 0.5
+
+#: Number of intervals :meth:`DensityGuide.ascent_step` samples the density
+#: at along the gradient when looking for the nearest maximum.
+LINE_SEARCH_POINTS: int = 16
+
+#: Largest offset (Å) the density may push the grabbed atom of an unanchored
+#: fragment away from the cursor, so the fragment as a whole - not only its
+#: orientation about the grabbed atom - settles into the density (see
+#: :meth:`MoietyDragSession._update_drift`).
+FRAGMENT_DRIFT_MAX: float = 0.5
+
+#: Fraction of that offset given up per drag update, so it relaxes back to
+#: the cursor away from density.  Also sets how completely a placement error
+#: is corrected on a peak: about ``DAMPING / (DAMPING + DECAY)``, i.e. ~90 %.
+FRAGMENT_DRIFT_DECAY: float = 0.05
 
 #: Gradient magnitude (e/Å⁴, roughly) below which the moiety is considered to
 #: have settled into a local density maximum ("snapped").  Loosened together
@@ -1338,40 +1371,75 @@ class DensityGuide:
         The grid is periodic, so the point is wrapped into ``[0, 1)``
         fractional coordinates first.
         """
-        shape = np.array(self.grid.shape, dtype=float)
-        frac = self._to_fractional(cart_point) % 1.0
-        idx = frac * shape
+        return float(self.sample_many(np.asarray(cart_point, dtype=float)[None, :])[0])
+
+    def sample_many(self, cart_points: np.ndarray) -> np.ndarray:
+        """:meth:`sample` for an ``(N, 3)`` array of points at once."""
+        shape = np.array(self.grid.shape)
+        idx = (self._to_fractional(cart_points) % 1.0) * shape
         i0 = np.floor(idx).astype(int)
         t = idx - i0
-        i1 = (i0 + 1) % self.grid.shape
-        i0 = i0 % self.grid.shape
-
-        c000 = self.grid[i0[0], i0[1], i0[2]]
-        c100 = self.grid[i1[0], i0[1], i0[2]]
-        c010 = self.grid[i0[0], i1[1], i0[2]]
-        c001 = self.grid[i0[0], i0[1], i1[2]]
-        c110 = self.grid[i1[0], i1[1], i0[2]]
-        c101 = self.grid[i1[0], i0[1], i1[2]]
-        c011 = self.grid[i0[0], i1[1], i1[2]]
-        c111 = self.grid[i1[0], i1[1], i1[2]]
-
-        c00 = c000 * (1 - t[0]) + c100 * t[0]
-        c01 = c001 * (1 - t[0]) + c101 * t[0]
-        c10 = c010 * (1 - t[0]) + c110 * t[0]
-        c11 = c011 * (1 - t[0]) + c111 * t[0]
-        c0 = c00 * (1 - t[1]) + c10 * t[1]
-        c1 = c01 * (1 - t[1]) + c11 * t[1]
-        return float(c0 * (1 - t[2]) + c1 * t[2])
+        i1 = (i0 + 1) % shape
+        i0 = i0 % shape
+        x0, y0, z0 = i0.T
+        x1, y1, z1 = i1.T
+        tx, ty, tz = t.T
+        g = self.grid
+        c00 = g[x0, y0, z0] * (1 - tx) + g[x1, y0, z0] * tx
+        c01 = g[x0, y0, z1] * (1 - tx) + g[x1, y0, z1] * tx
+        c10 = g[x0, y1, z0] * (1 - tx) + g[x1, y1, z0] * tx
+        c11 = g[x0, y1, z1] * (1 - tx) + g[x1, y1, z1] * tx
+        c0 = c00 * (1 - ty) + c10 * ty
+        c1 = c01 * (1 - ty) + c11 * ty
+        return c0 * (1 - tz) + c1 * tz
 
     def gradient(self, cart_point: np.ndarray, step: float = DENSITY_GRADIENT_STEP) -> np.ndarray:
         """Numerical (central-difference) gradient of the density, in Cartesian Å."""
         p = np.asarray(cart_point, dtype=float)
-        grad = np.zeros(3)
-        for axis in range(3):
-            dp = np.zeros(3)
-            dp[axis] = step
-            grad[axis] = (self.sample(p + dp) - self.sample(p - dp)) / (2.0 * step)
-        return grad
+        offsets = np.eye(3) * step
+        values = self.sample_many(np.vstack((p + offsets, p - offsets)))
+        return (values[:3] - values[3:]) / (2.0 * step)
+
+    def ascent_step(
+        self,
+        cart_point: np.ndarray,
+        max_step: float = DENSITY_NUDGE_STRENGTH,
+        damping: float = DENSITY_NUDGE_DAMPING,
+    ) -> np.ndarray:
+        """Displacement (Å) that moves *cart_point* uphill without overshooting.
+
+        The reach is ``max_step · min(|∇ρ|, 1)`` along the gradient, as a
+        plain fixed-length step would be.  The density is then searched along
+        that line out to twice the reach, the maximum refined with a parabola,
+        and the step limited to ``damping`` times the distance to it.  Far
+        from a peak that changes nothing; close to one, repeated steps close
+        in on it monotonically instead of jumping back and forth across it.
+        A line search rather than derivatives, because curvature estimated
+        from a trilinearly interpolated grid is too noisy to rely on.
+        """
+        p = np.asarray(cart_point, dtype=float)
+        grad = self.gradient(p)
+        norm = float(np.linalg.norm(grad))
+        if norm <= 1e-9:
+            return np.zeros(3)
+        direction = grad / norm
+        reach = max_step * min(norm, 1.0)
+
+        spacing = 2.0 * reach / LINE_SEARCH_POINTS
+        ts = spacing * np.arange(-1, LINE_SEARCH_POINTS + 1)
+        values = self.sample_many(p + ts[:, None] * direction)
+        # Nearest point reaching the maximum: trilinear interpolation gives a
+        # peak between grid nodes a flat top, and any point on it will do.
+        top = float(values.max())
+        k = int(np.argmax(values >= top - 1e-9 * max(1.0, abs(top))))
+        if k == 0:
+            return np.zeros(3)
+        peak = float(ts[k])
+        if k < len(ts) - 1:
+            curvature = values[k - 1] - 2.0 * values[k] + values[k + 1]
+            if curvature < 0.0:
+                peak += 0.5 * spacing * (values[k - 1] - values[k + 1]) / curvature
+        return direction * min(reach, damping * max(peak, 0.0))
 
     def score(self, points: dict[int, np.ndarray]) -> float:
         """Sum of the interpolated density at every given point."""
@@ -1403,6 +1471,13 @@ class MoietyDragSession:
     snapped: bool = False
     _snap_target: np.ndarray | None = field(default=None, repr=False)
     _last_positions: dict[int, np.ndarray] = field(default_factory=dict, repr=False)
+    _drift: np.ndarray = field(default_factory=lambda: np.zeros(3), repr=False)
+
+    @property
+    def drift(self) -> np.ndarray:
+        """Current offset (Å) of the grabbed atom from the cursor, see
+        :meth:`_update_drift`."""
+        return self._drift.copy()
 
     def update(self, target: np.ndarray) -> dict[int, np.ndarray]:
         """Advance the drag towards *target* (a world-space Cartesian point).
@@ -1438,8 +1513,11 @@ class MoietyDragSession:
             # size.  TorsionDrag takes the same two arguments and applies
             # them the same way, on top of its rotation about the bond.
             external_forces = self._density_nudges(self._solver.positions)
+            drive = target
+            if isinstance(self._solver, ElasticDrag) and not self._solver.anchors:
+                drive = target + self._update_drift(external_forces)
             positions = self._solver.update(
-                self.grabbed_index, self._bias_target(target), external_forces=external_forces,
+                self.grabbed_index, self._bias_target(drive), external_forces=external_forces,
             )
 
         if self.density is not None:
@@ -1454,6 +1532,35 @@ class MoietyDragSession:
         self._last_positions = positions
         return positions
 
+    def _update_drift(self, nudges: dict[int, np.ndarray] | None) -> np.ndarray:
+        """Let the density shift a free fragment as a whole.
+
+        The grabbed atom is pinned to its drive point, so the passive atoms'
+        nudges alone can only rotate the fragment about it: its *position*
+        would be fixed entirely by the cursor - including the depth, which
+        the cursor cannot change at all.  So their mass-weighted mean is
+        accumulated into a persistent offset of the drive point from the
+        cursor.  Accumulating it (rather than adding it afresh each frame)
+        is what removes the whole placement error, not just a fraction of
+        it.  The offset is capped at :data:`FRAGMENT_DRIFT_MAX` and decays by
+        :data:`FRAGMENT_DRIFT_DECAY` per update, so the atom returns to the
+        cursor once there is no density left to pull it.
+
+        Only used for an unanchored fragment: with anchors the translation is
+        held by their springs, and the offset would just sit at its cap.
+        """
+        drift = self._drift * (1.0 - FRAGMENT_DRIFT_DECAY)
+        if nudges:
+            masses = self._solver.masses if isinstance(self._solver, ElasticDrag) else {}
+            weights = np.array([masses.get(i, 1.0) for i in nudges])
+            moves = np.array(list(nudges.values()))
+            drift = drift + weights @ moves / weights.sum()
+        length = float(np.linalg.norm(drift))
+        if length > FRAGMENT_DRIFT_MAX:
+            drift *= FRAGMENT_DRIFT_MAX / length
+        self._drift = drift
+        return drift
+
     def _bias_target(self, target: np.ndarray) -> np.ndarray:
         """Nudge the grabbed atom's own drive point towards a nearby peak.
 
@@ -1467,11 +1574,10 @@ class MoietyDragSession:
         """
         if self.density is None:
             return target
-        grad = self.density.gradient(target)
-        norm = float(np.linalg.norm(grad))
-        if norm <= 1e-9:
+        nudge = self.density.ascent_step(target)
+        if not nudge.any():
             return target
-        return target + grad / norm * min(norm, 1.0) * DENSITY_NUDGE_STRENGTH
+        return target + nudge
 
     def _density_nudges(
         self, positions: dict[int, np.ndarray],
@@ -1489,10 +1595,9 @@ class MoietyDragSession:
         for i, p in positions.items():
             if i == self.grabbed_index or i in getattr(self._solver, 'anchors', ()):
                 continue
-            grad = self.density.gradient(p)
-            norm = float(np.linalg.norm(grad))
-            if norm > 1e-9:
-                nudges[i] = grad / norm * min(norm, 1.0) * DENSITY_NUDGE_STRENGTH
+            nudge = self.density.ascent_step(p)
+            if nudge.any():
+                nudges[i] = nudge
         return nudges
 
 

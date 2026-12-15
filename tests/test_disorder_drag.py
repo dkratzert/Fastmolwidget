@@ -911,6 +911,110 @@ def test_bias_target_is_identity_without_density():
     assert session._bias_target(target) is target
 
 
+def test_ascent_step_never_overshoots_a_sharp_peak():
+    """A fixed-length step jumps past any peak sharper than about
+    1/DENSITY_NUDGE_STRENGTH, which made heavy atoms flicker back and forth
+    across it; the curvature-limited step must stay on the near side."""
+    peak = np.array([3.0, 3.0, 3.0])
+    guide = DensityGuide(_gaussian_grid(60, 8.0, tuple(peak), sigma=0.25), np.eye(3) * 8.0)
+    for offset in (0.02, 0.05, 0.1, 0.2, 0.4):
+        point = peak + np.array([offset, 0.0, 0.0])
+        moved = point + guide.ascent_step(point)
+        assert peak[0] < moved[0] <= point[0]
+
+
+def test_bias_target_tracks_the_mouse_monotonically_across_a_peak():
+    """Sweeping the mouse over a sharp peak must not make the grabbed atom
+    run the other way.  A fixed-length step reversed it by ~0.26 Å here; what
+    remains comes from the trilinear interpolation's flat top between grid
+    nodes and is a fraction of the 0.13 Å grid spacing."""
+    connections = [(0, 1)]
+    positions = {0: np.zeros(3), 1: np.array([1.5, 0.0, 0.0])}
+    peak = np.array([3.0, 3.0, 3.0])
+    guide = DensityGuide(_gaussian_grid(60, 8.0, tuple(peak), sigma=0.25), np.eye(3) * 8.0)
+    session = build_drag_session(connections, positions, {0}, 1, density=guide)
+    assert session is not None
+
+    xs = [session._bias_target(peak + np.array([d, 0.0, 0.0]))[0]
+          for d in np.linspace(-0.4, 0.4, 41)]
+    assert np.diff(xs).min() > -0.02
+
+
+def test_passive_atom_on_a_sharp_peak_does_not_flicker(monkeypatch):
+    """Mouse jitter must not be amplified into large jumps of a passive atom
+    sitting on a sharp density peak (the terminal Cl of a dragged CH2Cl2)."""
+    from itertools import pairwise
+
+    from fastmolwidget import disorder_drag
+    monkeypatch.setattr(disorder_drag, 'SNAP_GRADIENT_TOL', 0.0)
+
+    peak = np.array([4.0, 4.0, 4.0])
+    positions = {0: peak + np.array([0.0, 0.1, 0.0]), 1: peak + np.array([1.5, 0.1, 0.0])}
+    guide = DensityGuide(_gaussian_grid(64, 8.0, tuple(peak), sigma=0.25), np.eye(3) * 8.0)
+    session = build_drag_session([(0, 1)], positions, set(), 1, density=guide)
+    assert session is not None
+
+    rng = np.random.default_rng(0)
+    history = [session.update(positions[1] + rng.normal(0.0, 0.01, 3))[0] for _ in range(60)]
+    settled = history[20:]
+    jumps = [float(np.linalg.norm(b - a)) for a, b in pairwise(settled)]
+    assert np.mean(jumps) < 0.03
+
+
+def _dichloromethane_like(shift):
+    """C (0) with two Cl (1, 2) and density peaks at the Cl sites + *shift*."""
+    positions = {
+        0: np.array([4.0, 4.0, 4.0]),
+        1: np.array([5.0, 5.0, 5.0]),
+        2: np.array([3.0, 3.0, 5.0]),
+    }
+    grid = sum(_gaussian_grid(64, 8.0, tuple(positions[i] + shift), sigma=0.3) for i in (1, 2))
+    guide = DensityGuide(grid, np.eye(3) * 8.0)
+    masses = {0: atomic_mass('C'), 1: atomic_mass('Cl'), 2: atomic_mass('Cl')}
+    return positions, guide, masses
+
+
+def test_free_fragment_slides_into_density_beyond_the_cursor():
+    """Grabbing the C of a free CH2Cl2-like fragment must not fix the whole
+    fragment's position to the cursor: the Cl peaks lie 0.3 Å off in a
+    direction (depth) the cursor cannot reach, and the density has to pull
+    the fragment there."""
+    shift = np.array([0.0, 0.0, 0.3])
+    positions, guide, masses = _dichloromethane_like(shift)
+    session = build_drag_session([(0, 1), (0, 2)], positions, set(), 0,
+                                 density=guide, masses=masses)
+    assert session is not None
+
+    for _ in range(60):
+        new = session.update(positions[0])
+    for i in (1, 2):
+        assert float(np.linalg.norm(new[i] - (positions[i] + shift))) < 0.1
+    assert session.drift[2] > 0.2
+
+
+def test_fragment_drift_is_capped():
+    from fastmolwidget.disorder_drag import FRAGMENT_DRIFT_MAX
+
+    positions, guide, masses = _dichloromethane_like(np.array([0.0, 0.0, 1.0]))
+    session = build_drag_session([(0, 1), (0, 2)], positions, set(), 0,
+                                 density=guide, masses=masses)
+    assert session is not None
+    for _ in range(100):
+        session.update(positions[0])
+    assert float(np.linalg.norm(session.drift)) <= FRAGMENT_DRIFT_MAX + 1e-9
+
+
+def test_anchored_fragment_does_not_drift():
+    positions, guide, masses = _dichloromethane_like(np.array([0.0, 0.0, 0.3]))
+    positions[3] = np.array([4.0, 5.5, 4.0])
+    session = build_drag_session([(0, 1), (0, 2), (1, 3)], positions, {3}, 0,
+                                 density=guide, masses=masses)
+    assert session is not None
+    for _ in range(20):
+        session.update(positions[0])
+    assert not session.drift.any()
+
+
 
 # ---------------------------------------------------------------------------
 # bond_split_ends
