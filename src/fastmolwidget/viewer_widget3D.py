@@ -410,7 +410,10 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
         else:
             self._summary_widget.show_summary(self._summary, 'failed')
         self._update_edit_controls()
-        if success and self._render_widget.residual_density_map is not None:
+        if success:
+            # The map and the drag's snapping guide were both computed from
+            # the model as it was before the refinement.  Clearing also drops
+            # a cached guide while no map is shown.
             self.clear_residual_density()
             self._sync_density_controls()
 

@@ -30,11 +30,15 @@ from fastmolwidget.density import (
     DEFAULT_SIGMA,
     DEFAULT_WEAK_WEIGHT,
     HAS_DENSITY_CPP,
+    SOFTEN_ANISOTROPY,
+    SOFTEN_U_SCALE,
     ResidualDensityMap,
     calculate_residual_density,
     force_isotropic_adps,
+    median_u_eq,
     small_structure_from_cif,
     small_structure_from_shelx,
+    soften_adps,
 )
 
 DATA = Path('tests/test-data')
@@ -1059,14 +1063,91 @@ def test_force_isotropic_adps_only_flattens_the_given_labels(shelx_structure):
             assert flattened.u_iso == pytest.approx(original.u_iso)
 
 
-def test_calculate_residual_density_accepts_iso_u_override():
-    """A dedicated map for disorder-fitting: same reflections, flattened ADPs."""
+def test_calculate_residual_density_softens_the_given_adps():
+    """A dedicated map for disorder-fitting: same reflections, softened ADPs."""
     normal = calculate_residual_density(RES, HKL)
-    flattened = calculate_residual_density(RES, HKL, iso_u_override=0.045)
-    assert flattened.array.shape == normal.array.shape
-    # Flattening the ADPs changes Fc and therefore the map - it should not be
-    # byte-identical to the normal map.
-    assert not np.allclose(flattened.array, normal.array)
+    softened = calculate_residual_density(RES, HKL, flatten_adps=['C15', 'N3'])
+    assert softened.array.shape == normal.array.shape
+    # Softening the ADPs changes Fc and therefore the map.
+    assert not np.allclose(softened.array, normal.array)
+
+
+def _cartesian_adp(structure, site):
+    reciprocal = structure.cell.reciprocal()
+    m = np.array(structure.cell.orth.mat.tolist()) @ np.diag([reciprocal.a, reciprocal.b, reciprocal.c])
+    a = site.aniso
+    u = np.array([[a.u11, a.u12, a.u13], [a.u12, a.u22, a.u23], [a.u13, a.u23, a.u33]])
+    return m @ u @ m.T
+
+
+def test_soften_adps_keeps_half_the_anisotropy_around_a_smaller_median(shelx_structure):
+    """ISOR-like: an isotropic core of 0.8 x the median U_eq, plus half the
+    site's own anisotropy in its own orientation."""
+    target = SOFTEN_U_SCALE * median_u_eq(shelx_structure)
+    soft = soften_adps(shelx_structure, ['c15'])
+    by_label = {s.label.upper(): s for s in soft.sites}
+
+    before = np.linalg.eigh(_cartesian_adp(shelx_structure, next(
+        s for s in shelx_structure.sites if s.label.upper() == 'C15')))
+    after = np.linalg.eigh(_cartesian_adp(soft, by_label['C15']))
+    expected = target + SOFTEN_ANISOTROPY * (before[0] - before[0].mean())
+    assert after[0] == pytest.approx(expected, abs=1e-6)
+    assert abs(before[1][:, -1] @ after[1][:, -1]) == pytest.approx(1.0, abs=1e-6)
+    assert by_label['C15'].u_iso == pytest.approx(target)
+
+    for original, site in zip(shelx_structure.sites, soft.sites):
+        if original.label.upper() != 'C15':
+            assert site.aniso.u11 == original.aniso.u11
+            assert site.u_iso == original.u_iso
+
+
+def test_soften_adps_gives_isotropic_sites_the_core_u(shelx_structure):
+    hydrogen = next(s for s in shelx_structure.sites if s.element.name == 'H')
+    soft = soften_adps(shelx_structure, [hydrogen.label])
+    site = next(s for s in soft.sites if s.label == hydrogen.label)
+    assert site.aniso.u11 == 0.0
+    assert site.u_iso == pytest.approx(SOFTEN_U_SCALE * median_u_eq(shelx_structure))
+
+
+def test_median_u_eq_matches_shelxfile(shelx_structure):
+    """Cross-check against shelxfile's own U_eq of every non-H atom."""
+    from shelxfile import Shelxfile
+
+    shx = Shelxfile()
+    shx.read_file(str(RES))
+    expected = np.median([atom.ueq for atom in shx.atoms
+                          if not atom.is_hydrogen and not atom.qpeak])
+    assert median_u_eq(shelx_structure) == pytest.approx(expected, rel=1e-3)
+
+
+def test_median_u_eq_ignores_hydrogens_and_uses_u_iso():
+    structure = gemmi.SmallStructure()
+    structure.cell = gemmi.UnitCell(10, 10, 10, 90, 90, 90)
+    for label, element, u_iso in (('C1', 'C', 0.02), ('C2', 'C', 0.03), ('O1', 'O', 0.04),
+                                  ('H1', 'H', 0.5), ('H2', 'H', 0.5)):
+        site = gemmi.SmallStructure.Site()
+        site.label, site.element, site.u_iso = label, gemmi.Element(element), u_iso
+        structure.add_site(site)
+    assert median_u_eq(structure) == pytest.approx(0.03)
+
+
+def test_softening_leaves_no_peak_on_a_small_atom(shelx_structure, monkeypatch):
+    """C15 of p31c has U_eq 0.022.  Flattened to a fixed 0.035 it became too
+    diffuse and left a +15 rms peak on its own site, which pulled a dragged
+    copy straight back onto the original.  Softened around the structure's
+    own overall U it must not."""
+    from fastmolwidget import density
+    from fastmolwidget.disorder_drag import DensityGuide
+
+    site = next(s for s in shelx_structure.sites if s.label.upper() == 'C15')
+    position = np.array(shelx_structure.cell.orthogonalize(site.fract).tolist())
+
+    softened = calculate_residual_density(RES, HKL, flatten_adps=['C15'])
+    monkeypatch.setattr(density, 'soften_adps',
+                        lambda structure, labels: force_isotropic_adps(structure, 0.035, labels))
+    fixed = calculate_residual_density(RES, HKL, flatten_adps=['C15'])
+    assert DensityGuide.from_map(fixed).sample(position) > 3 * fixed.rms
+    assert DensityGuide.from_map(softened).sample(position) < 0.0
 
 
 def test_global_block_is_ignored(tmp_path):

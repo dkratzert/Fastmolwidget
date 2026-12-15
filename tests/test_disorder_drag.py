@@ -884,9 +884,10 @@ def test_single_atom_moiety_is_pulled_towards_a_nearby_peak():
     assert float(np.linalg.norm(pos - peak)) < 0.1
 
 
-def test_bias_target_moves_towards_the_gradient():
-    """MoietyDragSession._bias_target must nudge, not just pass through,
-    when a density guide with a non-zero local gradient is present."""
+def test_density_pull_moves_the_drive_point_towards_the_gradient():
+    """MoietyDragSession._density_pull must nudge the grabbed atom's drive
+    point, not just pass the cursor through, when a density guide with a
+    non-zero local gradient is present."""
     connections = [(0, 1)]
     positions = {0: np.zeros(3), 1: np.array([1.5, 0.0, 0.0])}
     peak = np.array([3.0, 3.0, 3.0])
@@ -896,19 +897,21 @@ def test_bias_target_moves_towards_the_gradient():
     assert session is not None
 
     off_peak = peak + np.array([0.3, 0.0, 0.0])
-    biased = session._bias_target(off_peak)
+    biased, _ = session._density_pull(off_peak)
     assert not np.allclose(biased, off_peak)
     # Biasing must move it closer to the peak, not farther away or sideways.
     assert float(np.linalg.norm(biased - peak)) < float(np.linalg.norm(off_peak - peak))
 
 
-def test_bias_target_is_identity_without_density():
+def test_density_pull_is_identity_without_density():
     connections = [(0, 1)]
     positions = {0: np.zeros(3), 1: np.array([1.5, 0.0, 0.0])}
     session = build_drag_session(connections, positions, {0}, 1, density=None)
     assert session is not None
     target = np.array([2.0, 3.0, 4.0])
-    assert session._bias_target(target) is target
+    drive, nudges = session._density_pull(target)
+    assert drive is target
+    assert nudges is None
 
 
 def test_ascent_step_never_overshoots_a_sharp_peak():
@@ -923,7 +926,7 @@ def test_ascent_step_never_overshoots_a_sharp_peak():
         assert peak[0] < moved[0] <= point[0]
 
 
-def test_bias_target_tracks_the_mouse_monotonically_across_a_peak():
+def test_drive_point_tracks_the_mouse_monotonically_across_a_peak():
     """Sweeping the mouse over a sharp peak must not make the grabbed atom
     run the other way.  A fixed-length step reversed it by ~0.26 Å here; what
     remains comes from the trilinear interpolation's flat top between grid
@@ -935,7 +938,7 @@ def test_bias_target_tracks_the_mouse_monotonically_across_a_peak():
     session = build_drag_session(connections, positions, {0}, 1, density=guide)
     assert session is not None
 
-    xs = [session._bias_target(peak + np.array([d, 0.0, 0.0]))[0]
+    xs = [session._density_pull(peak + np.array([d, 0.0, 0.0]))[0][0]
           for d in np.linspace(-0.4, 0.4, 41)]
     assert np.diff(xs).min() > -0.02
 
@@ -1013,6 +1016,37 @@ def test_anchored_fragment_does_not_drift():
     for _ in range(20):
         session.update(positions[0])
     assert not session.drift.any()
+
+
+def test_grabbed_atom_of_a_free_fragment_still_snaps_to_its_own_peak():
+    """The drift must not drag a grabbed atom off its own peak.
+
+    CH2Cl2-like, grabbed at a Cl whose peak is consistent with the bond
+    lengths, while the other Cl's peak sits 0.4 A off.  When only the *other*
+    atoms fed the drift, it chased that peak and pulled the grabbed Cl away
+    from its own one - on BB_LJ45_a the pull towards the grabbed atom's peak
+    fell from 0.47 to 0.11 of the gap to the cursor.  The grabbed atom's own
+    pull, weighted by its mass, now holds it.
+    """
+    positions = {
+        0: np.array([4.0, 4.0, 4.0]),
+        1: np.array([5.0, 5.0, 5.0]),
+        2: np.array([3.0, 3.0, 5.0]),
+    }
+    own_peak = positions[1]
+    grid = (_gaussian_grid(64, 8.0, tuple(own_peak), sigma=0.3)
+            + _gaussian_grid(64, 8.0, tuple(positions[2] + [0.0, 0.4, 0.0]), sigma=0.3))
+    guide = DensityGuide(grid, np.eye(3) * 8.0)
+    masses = {0: atomic_mass('C'), 1: atomic_mass('Cl'), 2: atomic_mass('Cl')}
+    session = build_drag_session([(0, 1), (0, 2)], positions, set(), 1,
+                                 density=guide, masses=masses)
+    assert session is not None
+
+    mouse = own_peak + np.array([0.15, -0.1, 0.0])
+    for _ in range(40):
+        grabbed = session.update(mouse)[1]
+    gap = float(np.linalg.norm(mouse - own_peak))
+    assert float(np.linalg.norm(grabbed - own_peak)) < 0.5 * gap
 
 
 
@@ -1410,7 +1444,7 @@ def test_density_guide_is_computed_off_the_ui_thread():
             return 'model', None
 
     host = SlowHost()
-    guide = host._get_disorder_density_guide()
+    guide = host._get_disorder_density_guide({'C1'})
 
     # Returned without waiting for the (still blocked) computation.
     assert guide is None
@@ -1430,19 +1464,20 @@ def test_invalidating_the_guide_discards_an_in_flight_result():
     assert host._disorder_density_generation != generation
 
     # A worker that started before the invalidation writes nothing.
-    host._compute_disorder_density_guide(generation)
+    host._compute_disorder_density_guide(generation, frozenset({'C1'}))
     assert host._disorder_density_guide is None
 
 
 
 def test_snapping_guide_keeps_refined_adps_outside_the_moiety():
-    """A heavy anchor must not be flattened in the snapping map.
+    """A heavy anchor must not be softened in the snapping map.
 
     ``BB_LJ45_a.res``: Pt1 fixed, O2 dragged onto its alternate-site peak.
     With every ADP forced isotropic the map has an ~80 e/A^3 residual on the Pt
     and a ripple at the Pt-C bond length, which pulled C11B up to 2 A away
     from its own peak, round the metal.  Only the dragged moiety may be
-    flattened.
+    softened.  (A softening core of 0.8 x the median U did the same, through
+    a hole on C11 itself - see ``density.SOFTEN_U_SCALE``.)
     """
     pytest.importorskip('fastmolwidget.density_cpp')
     from fake_drag_host import FakeRenderer
@@ -1457,8 +1492,8 @@ def test_snapping_guide_keeps_refined_adps_outside_the_moiety():
         def _density_sources(self, model=None, reflections=None):
             return path, None
 
-        def _get_disorder_density_guide(self, flatten_labels=None):
-            self.requested = frozenset(flatten_labels)
+        def _get_disorder_density_guide(self, moiety_labels, key=None):
+            self.requested = frozenset(moiety_labels)
             self._compute_disorder_density_guide(
                 self._disorder_density_generation, self.requested)
             return self._disorder_density_guide

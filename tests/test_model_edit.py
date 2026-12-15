@@ -440,3 +440,57 @@ def test_deleting_a_bond_to_a_symmetry_image_writes_eqiv(tmp_path, x_carbon, ope
     loader.set_grow(False)
     loader.set_grow(True)
     assert bonds_between(host, 'C1', 'C1') == []
+
+
+# ------------------------------------------------- the drag's density guide
+
+DCM = ('C1X', 'CL2', 'CL3', 'H1A', 'H1B')
+
+
+class GuideRecorder(FakeRenderer):
+    """Records what the drag asks the snapping guide for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.guide_requests: list[tuple[frozenset[str], frozenset[str]]] = []
+
+    def _get_disorder_density_guide(self, moiety_labels, key=None):
+        self.guide_requests.append((frozenset(key), frozenset(moiety_labels)))
+
+
+def test_split_pairs_remember_the_names_in_the_file():
+    host, loader = load(DATA / 'BB_LJ45_a.res')
+    host.drag(host.index('C1X'), [0.3, 0.2, 0.0])
+    commit_last(host, loader)
+
+    session = loader.edit_session
+    assert {pair.source for pair in session.pairs} == set(DCM)
+    names = session.source_names_in(loader.atom_sources)
+    assert names[host.index('C1XA')] == 'C1X'
+    assert names[host.index('C1XB')] == 'C1X'
+
+    session.undo()
+    assert session.source_names_in(loader.atom_sources) == {}
+
+
+def test_dragging_a_split_again_uses_the_first_drags_guide():
+    """The guide is computed from the file on disk, which still has C1X etc.
+    after the split renamed them to C1XA/C1XB in the edited model.  A second
+    drag of either half must soften those file atoms - and, as the file has
+    not changed, ask for the very guide the first drag cached."""
+    host = GuideRecorder()
+    loader = MoleculeLoader(host)
+    loader.load_file(DATA / 'BB_LJ45_a.res')
+    host.drag(host.index('C1X'), [0.3, 0.2, 0.0])
+    commit_last(host, loader)
+
+    halves = ('C1XB', 'C1XA')
+    for half in halves:
+        host.drag(host.index(half), [0.05, 0.0, 0.0])
+    first, *again = host.guide_requests
+    assert first[0] == frozenset(DCM)
+    for half, (key, labels) in zip(halves, again, strict=True):
+        assert key == first[0]
+        assert set(DCM) <= labels
+        # Its current name too, for when a refinement has replaced the file.
+        assert half in labels

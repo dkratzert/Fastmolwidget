@@ -261,7 +261,8 @@ class MoleculeLoader:
         self._widget._is_packed = self._pack_enabled
         register = getattr(self._widget, 'register_disorder_pairs', None)
         if register is not None:
-            register(session.pairs_in(self._atom_sources))
+            register(session.pairs_in(self._atom_sources),
+                     session.source_names_in(self._atom_sources))
         remove_bonds = getattr(self._widget, 'remove_bonds', None)
         if remove_bonds is not None:
             freed = session.freed_pairs_in(self._atom_sources)

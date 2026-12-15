@@ -145,11 +145,16 @@ class SplitPair:
         (an ordinary split).  For a special-position split the copy is an
         explicit atom displayed as itself, while *first* is displayed through
         *op*.
+    :ivar source: The atom's name before it was split (``C1`` for ``C1A`` /
+        ``C1B``) - the name it has in the file on disk until that is
+        replaced, e.g. by a refinement.  The drag's snapping guide is
+        computed from that file.
     """
 
     first: str
     second: str
     op: gemmi.Op | None = None
+    source: str = ''
 
 
 @dataclass
@@ -413,6 +418,18 @@ class ModelEditSession:
                     found.append((first, second))
         return found
 
+    def source_names_in(self, sources: Sequence[AtomSource | None]) -> dict[int, str]:
+        """The pre-split name (:attr:`SplitPair.source`) of every displayed
+        atom that is one half of a recorded split, by display index."""
+        names: dict[str, str] = {}
+        for pair in self._pairs:
+            if pair.source:
+                names[pair.first.upper()] = pair.source
+                names[pair.second.upper()] = pair.source
+        return {index: names[source.name.upper()]
+                for index, source in enumerate(sources)
+                if source is not None and source.name.upper() in names}
+
     def freed_pairs_in(self, sources: Sequence[AtomSource | None]) -> list[tuple[int, int]]:
         """Displayed bonds removed by a ``FREE`` card, as index pairs.
 
@@ -595,6 +612,7 @@ class ModelEditSession:
         base = 10 * fvar
         taken: set[str] = set()
         first_names: dict[tuple[str, int], str] = {}
+        source_names = {key: atom.fullname_short for key, atom in file_atoms.items()}
         for key, atom in file_atoms.items():
             first_names[key] = document.split_name(atom, 'A', taken, keep_own_name=True)
             taken.add(first_names[key].upper())
@@ -665,9 +683,11 @@ class ModelEditSession:
             first_name = file_atoms[source.key].fullname_short
             copy = copy_atoms[index]
             if explicit:
-                pairs.append(SplitPair(first_name, copy.fullname_short, source.op))
+                pairs.append(SplitPair(first_name, copy.fullname_short, source.op,
+                                       source_names[source.key]))
             else:
-                pair = SplitPair(first_name, copy.fullname_short)
+                pair = SplitPair(first_name, copy.fullname_short,
+                                 source=source_names[source.key])
                 if pair not in pairs:
                     pairs.append(pair)
         self._pairs = tuple(pairs)

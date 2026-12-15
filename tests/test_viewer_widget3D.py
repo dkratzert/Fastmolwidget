@@ -2461,6 +2461,33 @@ def test_drag_frames_rebuild_density_immediately_outside_a_drag():
     assert widget._density_needs_rebuild is False
 
 
+def test_moiety_drag_keeps_showing_the_normal_map():
+    """The softened-ADP snapping guide is never drawn: during a guided moiety
+    drag, and after it, the cage shows the normal residual-density map."""
+    pytest.importorskip("fastmolwidget.density_cpp")
+    from types import SimpleNamespace
+
+    from fastmolwidget.density import calculate_residual_density
+    from fastmolwidget.disorder_drag import DensityGuide
+
+    path = data / "BB_LJ45_a.res"
+    widget = _load3d(path)
+    widget.show_residual_density()
+    normal_verts = widget._density_verts.copy()
+
+    guide_map = calculate_residual_density(
+        path, flatten_adps=['C1X', 'CL2', 'CL3', 'H1A', 'H1B'])
+    widget._disorder_drag_session = SimpleNamespace(  # a guided moiety drag
+        density=DensityGuide.from_map(guide_map))
+
+    widget._apply_drag_positions({0: np.asarray(widget.atoms[0].center, dtype=float)})
+    assert np.array_equal(widget._density_verts, normal_verts)
+
+    widget.end_drag()
+    assert widget.residual_density_map is not guide_map
+    assert np.array_equal(widget._density_verts, normal_verts)
+
+
 def test_ctrl_delete_deletes_the_selected_bond_and_writes_free():
     from qtpy.QtCore import Qt
 

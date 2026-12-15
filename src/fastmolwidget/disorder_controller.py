@@ -69,16 +69,18 @@ class DisorderDragMixin(_Base):
 
         #: Whether a freshly split moiety keeps its original anisotropic ADPs or
         #: is flattened to an isotropic equivalent.  The dedicated dragging guide
-        #: map remains isotropic regardless of this toggle, so the snap behaviour
-        #: stays consistent while the edited model can preserve the original ADP
-        #: form when preferred.
+        #: map softens the moiety's ADPs regardless of this toggle, so the snap
+        #: behaviour stays consistent while the edited model can preserve the
+        #: original ADP form when preferred.
         self._dragged_atoms_are_isotropic = True
         #: The active moiety drag session, or ``None`` between drags.
         self._disorder_drag_session: MoietyDragSession | None = None
-        #: Cached dedicated density map (moiety ADPs flattened isotropic) used
-        #: only for snapping a dragged moiety - separate from the displayed map.
+        #: Cached dedicated density guide (moiety ADPs softened, see
+        #: :meth:`_get_disorder_density_guide`) used only for snapping a dragged
+        #: moiety - separate from, and never shown instead of, the displayed map.
         self._disorder_density_guide = None
-        #: The labels whose ADPs the cached (or pending) guide flattens.
+        #: The identity (pre-split labels) of the moiety the cached (or pending)
+        #: guide was computed for.
         self._disorder_density_guide_key: frozenset[str] | None = None
         #: The worker thread building that guide, or ``None`` when idle.  The
         #: map is computed off the UI thread so the first frame of a drag is
@@ -91,6 +93,9 @@ class DisorderDragMixin(_Base):
         self._disorder_density_generation = 0
         #: Which atoms have been split into a part-2 copy, and how.
         self._disorder_split = DisorderSplit()
+        #: Each split half's name before the split, by atom index (see
+        #: :meth:`register_disorder_pairs`).
+        self._source_labels: dict[int, str] = {}
         #: Index of the atom being freely repositioned (Ctrl+Shift+drag), or
         #: ``None`` between drags.  No moiety, no anchors, no duplication -
         #: just that one atom's position changes.
@@ -129,20 +134,28 @@ class DisorderDragMixin(_Base):
     def _reset_disorder_split(self) -> None:
         """Forget every split - a reloaded atom list invalidates all indices."""
         self._disorder_split.clear()
+        self._source_labels = {}
         self._drag_start_positions = None
         self._pending_split = None
 
-    def register_disorder_pairs(self, pairs) -> None:
+    def register_disorder_pairs(self, pairs, source_labels=None) -> None:
         """Declare existing ``(part-1 index, part-2 index)`` split pairs.
 
         After a model is reloaded from a file that already contains a split
         made earlier, the renderer no longer knows which atom is whose copy.
         Registering the pairs restores that, so dragging either half moves
         it instead of splitting it a second time.
+
+        *source_labels* maps the index of each half to the atom's name before
+        the split (``C1A``/``C1B`` → ``C1``).  The snapping guide is computed
+        from the file on disk, which keeps that name until it is replaced -
+        by a refinement, say - so the guide softens both names.
         """
         mapping = {int(first): int(second) for first, second in pairs}
         if mapping:
             self._disorder_split.register(mapping)
+        self._source_labels = {int(index): str(label)
+                               for index, label in (source_labels or {}).items()}
 
     def _make_atom_isotropic(self, index: int) -> None:
         """Permanently flatten one atom's ADP to an isotropic equivalent.
@@ -316,9 +329,10 @@ class DisorderDragMixin(_Base):
             exclude=hydrogen_indices,
         )
 
+        identity, labels = self._model_labels_of(moiety)
         session = build_drag_session(
             connections, positions, anchor_indices, drag_grabbed_index,
-            density=self._get_disorder_density_guide(self._model_labels_of(moiety)),
+            density=self._get_disorder_density_guide(labels, key=identity),
             masses={i: atomic_mass(t) for i, t in enumerate(types)},
             riding_atoms=riding_atoms(types, [positions[i] for i in range(count)],
                                       connections),
@@ -514,21 +528,37 @@ class DisorderDragMixin(_Base):
     # Density guidance
     # ------------------------------------------------------------------
 
-    def _model_labels_of(self, moiety: set[int]) -> frozenset[str]:
-        """Labels of the model atoms *moiety* stands for (upper case).
+    def _model_labels_of(self, moiety: set[int]) -> tuple[frozenset[str], frozenset[str]]:
+        """What the guide for *moiety* softens, and what identifies it.
 
-        A part-2 copy made by a split is not in the model the guide is computed
-        from, so the original it was split from is named as well.
+        The guide is computed from the file on disk, which may not know the
+        displayed names: a part-2 copy made during this drag is not in it, so
+        the original it was split from is named as well; and a split already
+        written into the edited model renamed both halves (``C1`` →
+        ``C1A``/``C1B``), so their pre-split name is added too.  Names the
+        file does not have are ignored when the map is computed, so the
+        labels are right both before and after a refinement replaces it.
+
+        :returns: ``(identity, labels)``, upper case.  *identity* names each
+            atom by its pre-split name, so dragging either half of a split
+            again finds the guide of the first drag still cached - it stays
+            valid until the file is replaced.  *labels* are the names to
+            soften.
         """
         original_of = {copy: original for original, copy in self._disorder_duplicate_of.items()}
+        identity: set[str] = set()
         labels: set[str] = set()
         for index in moiety:
+            original = original_of.get(index, index)
+            source = self._source_labels.get(original)
+            identity.add((source or self._drag_atom_label(original)).upper())
             labels.add(self._drag_atom_label(index).upper())
-            if index in original_of:
-                labels.add(self._drag_atom_label(original_of[index]).upper())
-        return frozenset(labels)
+            labels.add(self._drag_atom_label(original).upper())
+            if source:
+                labels.add(source.upper())
+        return frozenset(identity), frozenset(labels)
 
-    def _get_disorder_density_guide(self, flatten_labels=None):
+    def _get_disorder_density_guide(self, moiety_labels, key=None):
         """Return the snapping guide for a moiety, computing it in the
         background when it is not ready yet.
 
@@ -543,22 +573,23 @@ class DisorderDragMixin(_Base):
         active session's ``density`` attribute.
 
         Uses the same sources as the displayed residual density, but with the
-        ADPs of *flatten_labels* - the dragged moiety - forced isotropic (see
-        :func:`~fastmolwidget.density.force_isotropic_adps`).  Every other atom
-        keeps its refined ADP: a flattened heavy anchor (a metal) leaves a huge
-        residual that pulls the moiety onto it.  ``None`` flattens every atom.
-        One map is cached; another moiety computes a new one.
+        ADPs of *moiety_labels* softened ISOR-like towards the structure's
+        overall thermal motion (:func:`~fastmolwidget.density.soften_adps`),
+        so the density their refined ADPs absorbed from the disorder partner
+        shows up.  Every other atom keeps its refined ADP: a softened heavy
+        anchor (a metal) leaves a huge residual that pulls the moiety onto it.
+        One map is cached, under *key* (default: *moiety_labels*); another
+        moiety computes a new one.
         """
-        key = None if flatten_labels is None else frozenset(
-            label.upper() for label in flatten_labels)
+        key = frozenset(label.upper() for label in (moiety_labels if key is None else key))
         if key != self._disorder_density_guide_key:
             self._invalidate_disorder_density_guide()
             self._disorder_density_guide_key = key
         if self._disorder_density_guide is None:
-            self._start_disorder_density_guide()
+            self._start_disorder_density_guide(frozenset(moiety_labels))
         return self._disorder_density_guide
 
-    def _start_disorder_density_guide(self) -> None:
+    def _start_disorder_density_guide(self, moiety_labels: frozenset[str]) -> None:
         """Start (or leave running) the background guide computation."""
         import threading
 
@@ -569,7 +600,7 @@ class DisorderDragMixin(_Base):
             return  # already being computed
         thread = threading.Thread(
             target=self._compute_disorder_density_guide,
-            args=(generation, self._disorder_density_guide_key),
+            args=(generation, moiety_labels),
             name='disorder-density-guide',
             daemon=True,
         )
@@ -577,26 +608,23 @@ class DisorderDragMixin(_Base):
         self._disorder_density_thread_generation = generation
         thread.start()
 
-    def _compute_disorder_density_guide(self, generation: int, flatten_labels=None) -> None:
+    def _compute_disorder_density_guide(self, generation: int, moiety_labels) -> None:
         """Worker body: build the guide and attach it to the live drag.
 
         Runs off the UI thread.  *generation* is the invalidation token that
         was current when the thread started; the result is thrown away if the
         model, the reflections or the moiety changed meanwhile (see
         :meth:`_invalidate_disorder_density_guide`), so a stale map is never
-        cached or wired into a session.  *flatten_labels* are the atoms whose
-        ADPs are flattened, ``None`` for all.
+        cached or wired into a session.  *moiety_labels* are the atoms whose
+        ADPs are softened.
         """
         from fastmolwidget.density import calculate_residual_density
-        from fastmolwidget.disorder_drag import DEFAULT_ISO_U, DensityGuide
+        from fastmolwidget.disorder_drag import DensityGuide
 
         try:
             model, reflections = self._density_sources(None, None)
-            density_map = calculate_residual_density(
-                model, reflections, iso_u_override=DEFAULT_ISO_U,
-                iso_u_labels=flatten_labels,
-            )
-            guide = DensityGuide.from_map(density_map)
+            guide = DensityGuide.from_map(calculate_residual_density(
+                model, reflections, flatten_adps=moiety_labels))
         except Exception:  # noqa: BLE001 - guidance is optional
             return
 

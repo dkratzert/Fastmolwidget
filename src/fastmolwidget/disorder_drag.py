@@ -64,13 +64,13 @@ its carbon" means physically.
 :class:`DensityGuide` samples a residual-density grid (trilinear
 interpolation) and its numerical gradient, so the moiety can be nudged
 towards a nearby density peak while it is dragged, and so the session can
-detect when it has settled onto one ("snapped").  Each nudge is a damped
-line-search step (:meth:`DensityGuide.ascent_step`) that never jumps past
-the peak - a fixed-length step overshoots the sharp peaks of heavy atoms and
-makes them flicker.  For a fragment without anchors the passive atoms' pull
-also shifts the fragment as a whole, by letting the grabbed atom drift up to
-:data:`FRAGMENT_DRIFT_MAX` from the cursor
-(:meth:`MoietyDragSession._update_drift`); otherwise its position - depth
+detect when it has settled onto one ("snapped").  Each nudge is a
+line-search step (:meth:`DensityGuide.ascent_step`) that ends on, and never
+jumps past, the peak - a fixed-length step overshoots the sharp peaks of
+heavy atoms and makes them flicker.  For a fragment without anchors the pull
+on all its atoms also shifts the fragment as a whole, by letting the grabbed
+atom drift up to :data:`FRAGMENT_DRIFT_MAX` from the cursor
+(:meth:`MoietyDragSession._density_pull`); otherwise its position - depth
 included - would be fixed by the cursor alone.
 
 :class:`MoietyDragSession` ties everything together and is the only object
@@ -109,7 +109,6 @@ __all__ = [
     'BREAKAWAY_DISTANCE',
     'DEFAULT_ISO_U',
     'DENSITY_GRADIENT_STEP',
-    'DENSITY_NUDGE_DAMPING',
     'HYDROGEN_ISO_U',
     'HYDROGEN_ISO_U',
     'DENSITY_NUDGE_STRENGTH',
@@ -137,10 +136,11 @@ __all__ = [
     'riding_atoms',
 ]
 
-#: Isotropic U (Å²) used for the dedicated density map computed for fitting a
-#: disorder moiety - see :func:`fastmolwidget.density.force_isotropic_adps`.
-#: A refined ADP "suctions" its own disorder partner's density into itself;
-#: flattening every atom to a small, plausible U removes that bias.
+#: Isotropic U (Å²) given to the atoms of a split disorder moiety when they
+#: are flattened, both on screen and in the written model. The density guide
+#: for the drag does *not* use it: it softens the moiety's ADPs towards the
+#: structure's own overall thermal motion instead
+#: (:func:`fastmolwidget.density.soften_adps`).
 DEFAULT_ISO_U: float = 0.035
 
 #: Hydrogen / deuterium atoms keep the smaller isotropic ADP size used by the
@@ -171,16 +171,6 @@ DENSITY_GRADIENT_STEP: float = 0.1
 #: the nudge.
 DENSITY_NUDGE_STRENGTH: float = 0.15
 
-#: Fraction of the remaining distance to a density peak that one nudge may
-#: cover (see :meth:`DensityGuide.ascent_step`).  A fixed
-#: :data:`DENSITY_NUDGE_STRENGTH` step overshoots any peak sharper than about
-#: ``1 / DENSITY_NUDGE_STRENGTH`` e/Å⁵ - routine for a heavy atom such as Cl
-#: once its ADP is flattened - so the atom jumped back and forth across the
-#: maximum on every mouse move.  Capping the step at a fraction of the
-#: distance makes the approach monotonic instead; below ``1.0`` it is also
-#: damped, so mouse jitter is attenuated rather than amplified.
-DENSITY_NUDGE_DAMPING: float = 0.5
-
 #: Number of intervals :meth:`DensityGuide.ascent_step` samples the density
 #: at along the gradient when looking for the nearest maximum.
 LINE_SEARCH_POINTS: int = 16
@@ -188,13 +178,13 @@ LINE_SEARCH_POINTS: int = 16
 #: Largest offset (Å) the density may push the grabbed atom of an unanchored
 #: fragment away from the cursor, so the fragment as a whole - not only its
 #: orientation about the grabbed atom - settles into the density (see
-#: :meth:`MoietyDragSession._update_drift`).
-FRAGMENT_DRIFT_MAX: float = 0.5
+#: :meth:`MoietyDragSession._density_pull`).
+FRAGMENT_DRIFT_MAX: float = 0.8
 
 #: Fraction of that offset given up per drag update, so it relaxes back to
-#: the cursor away from density.  Also sets how completely a placement error
-#: is corrected on a peak: about ``DAMPING / (DAMPING + DECAY)``, i.e. ~90 %.
-FRAGMENT_DRIFT_DECAY: float = 0.05
+#: the cursor away from density.  It also leaves a small part of a placement
+#: error uncorrected on a peak.
+FRAGMENT_DRIFT_DECAY: float = 0.005
 
 #: Gradient magnitude (e/Å⁴, roughly) below which the moiety is considered to
 #: have settled into a local density maximum ("snapped").  Loosened together
@@ -1404,18 +1394,22 @@ class DensityGuide:
         self,
         cart_point: np.ndarray,
         max_step: float = DENSITY_NUDGE_STRENGTH,
-        damping: float = DENSITY_NUDGE_DAMPING,
     ) -> np.ndarray:
         """Displacement (Å) that moves *cart_point* uphill without overshooting.
 
         The reach is ``max_step · min(|∇ρ|, 1)`` along the gradient, as a
         plain fixed-length step would be.  The density is then searched along
         that line out to twice the reach, the maximum refined with a parabola,
-        and the step limited to ``damping`` times the distance to it.  Far
-        from a peak that changes nothing; close to one, repeated steps close
-        in on it monotonically instead of jumping back and forth across it.
-        A line search rather than derivatives, because curvature estimated
-        from a trilinearly interpolated grid is too noisy to rely on.
+        and the step is limited to the distance to it.  Far from a peak that
+        changes nothing; close to one, the step ends on the peak instead of
+        jumping past it.  A fixed-length step overshoots any peak sharper than
+        about ``1 / max_step`` e/Å⁵ - routine for a heavy atom once its ADP
+        is softened - so the atom jumped back and forth across the maximum on
+        every mouse move.  A line search rather than derivatives, because
+        curvature estimated from a trilinearly interpolated grid is too noisy
+        to rely on.  (Taking only half the distance per step was tried too: it
+        steadied the atoms a little more, but capped the pull of a grabbed
+        atom at half the gap to its peak, which felt like weak snapping.)
         """
         p = np.asarray(cart_point, dtype=float)
         grad = self.gradient(p)
@@ -1439,7 +1433,7 @@ class DensityGuide:
             curvature = values[k - 1] - 2.0 * values[k] + values[k + 1]
             if curvature < 0.0:
                 peak += 0.5 * spacing * (values[k - 1] - values[k + 1]) / curvature
-        return direction * min(reach, damping * max(peak, 0.0))
+        return direction * min(reach, max(peak, 0.0))
 
     def score(self, points: dict[int, np.ndarray]) -> float:
         """Sum of the interpolated density at every given point."""
@@ -1476,7 +1470,7 @@ class MoietyDragSession:
     @property
     def drift(self) -> np.ndarray:
         """Current offset (Å) of the grabbed atom from the cursor, see
-        :meth:`_update_drift`."""
+        :meth:`_density_pull`."""
         return self._drift.copy()
 
     def update(self, target: np.ndarray) -> dict[int, np.ndarray]:
@@ -1494,31 +1488,13 @@ class MoietyDragSession:
             self.snapped = False
             self._snap_target = None
 
+        drive, nudges = self._density_pull(target)
         if self.mode == 'rigid':
             assert isinstance(self._solver, RigidPivotDrag)
-            # The rigid body has one controlling point (the grabbed atom),
-            # so guidance is expressed as a bias on its target instead of
-            # per-atom nudges - rotating towards it carries the whole
-            # fragment along.
-            positions = self._solver.update(self.grabbed_index, self._bias_target(target))
+            positions = self._solver.update(self.grabbed_index, drive)
         else:
             assert isinstance(self._solver, ElasticDrag | TorsionDrag)
-            # The grabbed atom is normally pinned to the mouse exactly, so
-            # without this it would never itself feel the density pull -
-            # only the *other*, passive atoms of the moiety would (see
-            # _density_nudges).  That leaves single-atom moieties (a very
-            # common case - dragging one terminal atom) with no guidance at
-            # all, since there is no other atom to nudge.  Biasing the
-            # grabbed atom's own drive point fixes that for every moiety
-            # size.  TorsionDrag takes the same two arguments and applies
-            # them the same way, on top of its rotation about the bond.
-            external_forces = self._density_nudges(self._solver.positions)
-            drive = target
-            if isinstance(self._solver, ElasticDrag) and not self._solver.anchors:
-                drive = target + self._update_drift(external_forces)
-            positions = self._solver.update(
-                self.grabbed_index, self._bias_target(drive), external_forces=external_forces,
-            )
+            positions = self._solver.update(self.grabbed_index, drive, external_forces=nudges)
 
         if self.density is not None:
             gradient_norm = sum(
@@ -1532,73 +1508,68 @@ class MoietyDragSession:
         self._last_positions = positions
         return positions
 
-    def _update_drift(self, nudges: dict[int, np.ndarray] | None) -> np.ndarray:
-        """Let the density shift a free fragment as a whole.
+    def _density_pull(
+        self, target: np.ndarray,
+    ) -> tuple[np.ndarray, dict[int, np.ndarray] | None]:
+        """The density guidance for one update.
 
-        The grabbed atom is pinned to its drive point, so the passive atoms'
-        nudges alone can only rotate the fragment about it: its *position*
-        would be fixed entirely by the cursor - including the depth, which
-        the cursor cannot change at all.  So their mass-weighted mean is
-        accumulated into a persistent offset of the drive point from the
-        cursor.  Accumulating it (rather than adding it afresh each frame)
-        is what removes the whole placement error, not just a fraction of
-        it.  The offset is capped at :data:`FRAGMENT_DRIFT_MAX` and decays by
-        :data:`FRAGMENT_DRIFT_DECAY` per update, so the atom returns to the
-        cursor once there is no density left to pull it.
+        Every moiety atom takes one :meth:`DensityGuide.ascent_step`:
 
-        Only used for an unanchored fragment: with anchors the translation is
-        held by their springs, and the offset would just sit at its cap.
-        """
-        drift = self._drift * (1.0 - FRAGMENT_DRIFT_DECAY)
-        if nudges:
-            masses = self._solver.masses if isinstance(self._solver, ElasticDrag) else {}
-            weights = np.array([masses.get(i, 1.0) for i in nudges])
-            moves = np.array(list(nudges.values()))
-            drift = drift + weights @ moves / weights.sum()
-        length = float(np.linalg.norm(drift))
-        if length > FRAGMENT_DRIFT_MAX:
-            drift *= FRAGMENT_DRIFT_MAX / length
-        self._drift = drift
-        return drift
+        * the **other** atoms as *nudges*, which the solver applies before its
+          constraint passes, so the fragment's own geometry absorbs them;
+        * the **grabbed** atom on its drive point.  It is pinned there, so
+          without this it would never feel the density itself - and a
+          single-atom moiety, with no other atom to nudge, no guidance at all.
 
-    def _bias_target(self, target: np.ndarray) -> np.ndarray:
-        """Nudge the grabbed atom's own drive point towards a nearby peak.
+        For an **unanchored** elastic fragment the drive point is also offset
+        from the cursor by a persistent *drift*: the mass-weighted mean of the
+        pulls on **all** its atoms, the grabbed one's included, accumulated.
+        The pinned grabbed atom would otherwise fix the fragment's position to
+        the cursor - including the depth, which the cursor cannot change - and
+        the nudges could only rotate the rest about it.  Accumulating (rather
+        than adding the mean afresh each frame) is what removes the whole
+        placement error, not just a fraction.  The grabbed atom has to be in
+        the mean: without it the drift chased the *other* atoms' peaks and
+        pulled a grabbed atom off its own one - the pull of a grabbed atom
+        towards its peak fell from 0.47 to 0.11 of the remaining distance on
+        ``BB_LJ45_a.res``.  With it, a heavy grabbed atom (Cl) keeps its own
+        peak while a light one (the C between two Cl) is still shifted by its
+        neighbours.  The drift is capped at :data:`FRAGMENT_DRIFT_MAX` and
+        decays by :data:`FRAGMENT_DRIFT_DECAY` per update, so the atom returns
+        to the cursor away from density.  With anchors their springs hold the
+        translation, and the drift would only sit at its cap.
 
-        Applied in both modes so the atom the user is actively controlling
-        is itself pulled towards density, not just whatever the elastic
-        solver's other, passive moiety atoms happen to be (see
-        :meth:`_density_nudges`) - the only guidance a single-atom moiety
-        ever gets, since it has no other atom to nudge.  Returns *target*
-        unchanged when there is no density guide or the local gradient is
-        (numerically) zero.
+        :returns: The grabbed atom's drive point, and the other atoms' nudges
+            (``None`` without a density guide).
         """
         if self.density is None:
-            return target
-        nudge = self.density.ascent_step(target)
-        if not nudge.any():
-            return target
-        return target + nudge
+            return target, None
 
-    def _density_nudges(
-        self, positions: dict[int, np.ndarray],
-    ) -> dict[int, np.ndarray] | None:
-        """Small per-atom step along the local density gradient.
-
-        Only used by the elastic solver's *other*, passive moiety atoms -
-        the grabbed atom's own drive point is biased separately by
-        :meth:`_bias_target`, and the rigid solver has no other atoms at all
-        (dragging any of its atoms rotates the whole rigid body).
-        """
-        if self.density is None:
-            return None
+        solver = self._solver
+        anchors = getattr(solver, 'anchors', ())
         nudges: dict[int, np.ndarray] = {}
-        for i, p in positions.items():
-            if i == self.grabbed_index or i in getattr(self._solver, 'anchors', ()):
-                continue
-            nudge = self.density.ascent_step(p)
-            if nudge.any():
-                nudges[i] = nudge
-        return nudges
+        for i, p in getattr(solver, 'positions', {}).items():
+            if i != self.grabbed_index and i not in anchors:
+                nudge = self.density.ascent_step(p)
+                if nudge.any():
+                    nudges[i] = nudge
+
+        drive = target
+        if isinstance(solver, ElasticDrag) and not solver.anchors:
+            drift = self._drift * (1.0 - FRAGMENT_DRIFT_DECAY)
+            pulls = dict(nudges)
+            own = self.density.ascent_step(target + drift)
+            if own.any():
+                pulls[self.grabbed_index] = own
+            if pulls:
+                weights = np.array([solver.masses.get(i, 1.0) for i in pulls])
+                drift = drift + weights @ np.array(list(pulls.values())) / weights.sum()
+            length = float(np.linalg.norm(drift))
+            if length > FRAGMENT_DRIFT_MAX:
+                drift *= FRAGMENT_DRIFT_MAX / length
+            self._drift = drift
+            drive = target + drift
+        return drive + self.density.ascent_step(drive), nudges
 
 
 def build_drag_session(

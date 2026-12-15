@@ -72,20 +72,37 @@ WEAK_DATA_EXPONENT: float = 3.0
 #: while still skipping most of a molecule's bounding box.
 CUBE_MASK_BLOCK: int = 8
 
+#: :func:`soften_adps`: the isotropic core as a fraction of the structure's
+#: median U_eq.  Slightly below 1 so fewer sites are left with a peak on
+#: themselves; not 0.8, which deepens the hole on the original site enough to
+#: push a dragged copy out the wrong way (C11 of ``BB_LJ45_a.res``).
+SOFTEN_U_SCALE: float = 0.9
+
+#: :func:`soften_adps`: fraction of a site's own anisotropy that is kept.
+SOFTEN_ANISOTROPY: float = 0.5
+
+#: :func:`soften_adps`: smallest eigenvalue allowed, as a fraction of the core.
+SOFTEN_MIN_EIGENVALUE: float = 0.2
+
 __all__ = [
     'DEFAULT_GRID_SPACING',
     'DEFAULT_MARGIN',
     'DEFAULT_SIGMA',
     'DEFAULT_WEAK_WEIGHT',
     'HAS_DENSITY_CPP',
+    'SOFTEN_ANISOTROPY',
+    'SOFTEN_MIN_EIGENVALUE',
+    'SOFTEN_U_SCALE',
     'WEAK_DATA_EXPONENT',
     'ModelSource',
     'ResidualDensityMap',
     'calculate_residual_density',
     'force_isotropic_adps',
+    'median_u_eq',
     'small_structure_from_block',
     'small_structure_from_cif',
     'small_structure_from_shelx',
+    'soften_adps',
 ]
 
 #: Model source accepted by :func:`calculate_residual_density`.
@@ -921,8 +938,7 @@ def calculate_residual_density(
     grid_spacing: float = DEFAULT_GRID_SPACING,
     d_min: float | None = None,
     weak_weight: float = DEFAULT_WEAK_WEIGHT,
-    iso_u_override: float | None = None,
-    iso_u_labels: Iterable[str] | None = None,
+    flatten_adps: Iterable[str] | None = None,
 ) -> ResidualDensityMap:
     """Compute a residual (Fo−Fc) density map from a model and reflection data.
 
@@ -940,14 +956,11 @@ def calculate_residual_density(
     :param d_min: Optional resolution cut-off in Å.  ``None`` uses all data.
     :param weak_weight: Strength of the down-weighting of weak data, see
         :func:`_weak_data_damping`.  ``0.0`` disables it.
-    :param iso_u_override: When given, every atom's ADP is replaced by an
-        isotropic ``U`` of this value (Å²) before *F*\\ :sub:`c` is summed,
-        see :func:`force_isotropic_adps`.  Used for interactive disorder-
-        moiety fitting, where refined ADPs would otherwise bias the shape of
-        the alternate-site peak.  ``None`` (the default) uses the model's own
-        ADPs.
-    :param iso_u_labels: Restricts *iso_u_override* to the sites with these
-        labels (the disordered moiety); ``None`` applies it to every site.
+    :param flatten_adps: Labels of sites whose ADPs are softened towards
+        isotropic before *F*\\ :sub:`c` is summed (see :func:`soften_adps`) -
+        the moiety being fitted to its disorder partner, whose refined ADPs
+        would otherwise have absorbed part of the partner's density.  ``None``
+        (the default) uses the model's own ADPs throughout.
     :returns: The computed map.
     :raises FileNotFoundError: If *hkl_path* is ``None`` and no reflection
         data could be found for the model.
@@ -956,8 +969,8 @@ def calculate_residual_density(
     """
     model = model_path if _is_model_object(model_path) else Path(model_path)
     structure, params = _load_model(model)
-    if iso_u_override is not None:
-        structure = force_isotropic_adps(structure, iso_u_override, iso_u_labels)
+    if flatten_adps is not None:
+        structure = soften_adps(structure, flatten_adps)
     if structure.spacegroup is None:
         raise ValueError(
             f'Could not determine the space group of {_source_name(model)}')
@@ -1134,6 +1147,92 @@ def _load_model(source: ModelSource) -> tuple[gemmi.SmallStructure, ShelxParamet
     if structure.wavelength:
         params.wavelength = structure.wavelength
     return structure, params
+
+
+def _adp_to_cartesian(cell: gemmi.UnitCell) -> np.ndarray:
+    """``M`` with ``U_cart = M · U · Mᵀ`` for a CIF/SHELX ``Uij`` tensor ``U``."""
+    reciprocal = cell.reciprocal()
+    return np.array(cell.orth.mat.tolist()) @ np.diag(
+        [reciprocal.a, reciprocal.b, reciprocal.c])
+
+
+def _adp_tensor(site: gemmi.SmallStructure.Site) -> np.ndarray:
+    a = site.aniso
+    return np.array([[a.u11, a.u12, a.u13],
+                     [a.u12, a.u22, a.u23],
+                     [a.u13, a.u23, a.u33]], dtype=float)
+
+
+def median_u_eq(structure: gemmi.SmallStructure) -> float:
+    """The structure's overall thermal motion: the median U_eq (Å²) of its
+    non-hydrogen sites.
+
+    U_eq is a third of the trace of the Cartesian ADP tensor; isotropic sites
+    contribute their ``u_iso``.  The median, not the mean, so a few badly
+    behaved atoms - typically the very disorder being fitted - do not drag it
+    up.  Falls back to all sites when there are no non-hydrogen ones.
+
+    :raises ValueError: If no site has a positive U.
+    """
+    sites = list(structure.sites)
+    heavy = [s for s in sites if s.element.name not in ('H', 'D')] or sites
+    to_cartesian = _adp_to_cartesian(structure.cell)
+    tensors = np.array([_adp_tensor(s) for s in heavy], dtype=float).reshape(-1, 3, 3)
+    traces = np.trace(to_cartesian @ tensors @ to_cartesian.T, axis1=1, axis2=2) / 3.0
+    anisotropic = np.any(tensors != 0.0, axis=(1, 2))
+    u_eq = np.where(anisotropic, traces, [s.u_iso for s in heavy])
+    u_eq = u_eq[u_eq > 0.0]
+    if not len(u_eq):
+        raise ValueError(f'{structure.name or "The structure"} has no positive displacement parameters')
+    return float(np.median(u_eq))
+
+
+def soften_adps(structure: gemmi.SmallStructure, labels: Iterable[str]) -> gemmi.SmallStructure:
+    """Return a copy of *structure* with the ADPs of *labels* pulled towards
+    isotropic, ISOR-like, for fitting a disorder moiety.
+
+    A refined ADP absorbs part of its own disorder partner's density, so the
+    partner peak in the residual map is weak or missing.  Each labelled site
+    becomes ``U' = U_t·I + k·(U − U_eq·I)``: an isotropic core of
+    ``U_t =`` :data:`SOFTEN_U_SCALE` × the structure's median U_eq
+    (:func:`median_u_eq`), plus :data:`SOFTEN_ANISOTROPY` of the site's own
+    anisotropy, in its own orientation.  Eigenvalues are kept at least
+    :data:`SOFTEN_MIN_EIGENVALUE` × ``U_t``.  Isotropic sites get ``U_t``.
+
+    Why not fully isotropic: making an elongated ADP round leaves density at
+    *both* ends of its long axis, nearly as strong on the far side as on the
+    partner's.  Over the 48 worst-ADP atoms of ``tests/test-data``, keeping
+    half the anisotropy found the partner as often (46 instead of 45 of 48),
+    with the far peak at 0.62 instead of 0.81 of the partner's height (18
+    instead of 30 above 0.7), for partner peaks of 5.1 instead of 8.4 rms.
+    Why the median and not a fixed U: a U larger than the site's own leaves a
+    peak *on* the site, which pulls a dragged copy back onto its original.
+
+    Only soften the moiety itself: a heavy anchor (a metal) at a U it was not
+    refined at leaves a residual of the order of its atomic number around it.
+
+    :param structure: The structure to copy (not modified in place).
+    :param labels: Site labels to soften, case-insensitive; labels not in
+        *structure* are ignored.
+    """
+    wanted = {label.upper() for label in labels}
+    target = SOFTEN_U_SCALE * median_u_eq(structure)
+    to_cartesian = _adp_to_cartesian(structure.cell)
+    to_fractional = np.linalg.inv(to_cartesian)
+    soft = force_isotropic_adps(structure, target, wanted)
+    for original, site in zip(structure.sites, soft.sites, strict=True):
+        tensor = _adp_tensor(original)
+        if original.label.upper() not in wanted or not tensor.any():
+            continue
+        cartesian = to_cartesian @ tensor @ to_cartesian.T
+        u_eq = np.trace(cartesian) / 3.0
+        softened = target * np.eye(3) + SOFTEN_ANISOTROPY * (cartesian - u_eq * np.eye(3))
+        values, vectors = np.linalg.eigh(softened)
+        softened = vectors @ np.diag(np.maximum(values, SOFTEN_MIN_EIGENVALUE * target)) @ vectors.T
+        u = to_fractional @ softened @ to_fractional.T
+        site.aniso = gemmi.SMat33d(u[0, 0], u[1, 1], u[2, 2], u[0, 1], u[0, 2], u[1, 2])
+        site.u_iso = float(np.trace(softened) / 3.0)
+    return soft
 
 
 def force_isotropic_adps(

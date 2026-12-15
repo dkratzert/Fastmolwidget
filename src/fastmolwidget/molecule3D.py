@@ -2045,7 +2045,7 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
         self._density_neg_count = 0
         self._density_dirty = True
         self._density_needs_rebuild = False
-        # The dedicated flattened-ADP map used for moiety-drag snapping is
+        # The dedicated softened-ADP map used for moiety-drag snapping is
         # tied to the same model/reflections and must be recomputed too.
         self._invalidate_disorder_density_guide()
         self.update()

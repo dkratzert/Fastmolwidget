@@ -789,6 +789,16 @@ one undo step. That model is what the viewer shows from then on, so the edits
 survive **Grow** and **Pack Unit Cell**. **Save Model…** writes it as
 `<basename>.ins`. CIF and XYZ files can still be dragged, but only visually.
 
+While dragging, the moiety is pulled towards residual density in a dedicated
+map in which only the dragged atoms' ADPs are softened, ISOR-like: an
+isotropic core of 0.9 × the structure's median U_eq plus half of each atom's
+own anisotropy (`fastmolwidget.density.soften_adps`) — a freely refined ADP tends to
+absorb its own disorder partner's density. The structure you see always shows the
+normal residual-density map; the softened map only pulls the atoms. Shrinking
+an elongated ADP leaves density at *both* ends of its long axis; keeping half
+the anisotropy makes the far-side peak clearly weaker than the partner's, but
+the drag direction still decides which side wins.
+
 A split writes:
 
 | What | SHELXL |
