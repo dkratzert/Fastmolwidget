@@ -524,11 +524,17 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
     def _on_bonds_deleted(self, pairs) -> None:
         """Write deleted bonds into the SHELX model as ``FREE`` cards."""
         session = self._loader.edit_session
-        if session is None or not self._model_accepts_edit('The bond deletion'):
+        if session is None:
             return  # not an editable format: the deletion stays visual only
+        # The indices refer to the display the user acted on.  Applying
+        # pending editor text reloads it, so resolve them first; sources are
+        # matched to file atoms by name, not by position.
+        sources = list(self._loader.atom_sources)
+        if not self._model_accepts_edit('The bond deletion'):
+            return
         self._reloaded_for_edit = False
         try:
-            session.delete_bonds(pairs, self._loader.atom_sources)
+            session.delete_bonds(pairs, sources)
         except ModelEditError as error:
             QtWidgets.QMessageBox.warning(
                 self, 'Cannot change the model',
@@ -545,16 +551,19 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
             return  # not an editable format: the drag stays visual only
         from fastmolwidget.atoms import HYDROGEN_ELEMENTS
 
+        # Snapshot before a pending text edit can reload the display and
+        # renumber the atoms the drag's indices refer to.
+        sources = list(self._loader.atom_sources)
+        hydrogens = [i for i, atom in enumerate(self._render_widget.atoms)
+                     if atom.type_ in HYDROGEN_ELEMENTS]
         if not self._model_accepts_edit('The drag'):
             self.last_commit_report = None
             return
 
-        hydrogens = [i for i, atom in enumerate(self._render_widget.atoms)
-                     if atom.type_ in HYDROGEN_ELEMENTS]
         self._reloaded_for_edit = False
         try:
             self.last_commit_report = session.commit(
-                edit, self._loader.atom_sources, hydrogens=hydrogens)
+                edit, sources, hydrogens=hydrogens)
         except ModelEditError as error:
             self.last_commit_report = None
             QtWidgets.QMessageBox.warning(

@@ -201,6 +201,63 @@ def test_saving_writes_what_the_editor_shows(viewer, tmp_path):
     assert 'REM unapplied' in written.read_text()
 
 
+# ------------------------------------- edits on top of pending editor text
+
+
+def with_leading_atom(text: str) -> str:
+    """*text* with a new atom ahead of all others, renumbering every index."""
+    head, fvar, rest = text.partition('\nFVAR')
+    line_end = rest.index('\n')
+    return (head + fvar + rest[:line_end]
+            + '\nC99   1    0.100000    0.100000    0.100000    11.00000    0.05000'
+            + rest[line_end:])
+
+
+def bond_between(widget: MoleculeViewer3DWidget, first: str, second: str) -> tuple[int, int]:
+    atoms = widget.render_widget.atoms
+    (pair,) = [(i, j) for i, j in widget.render_widget.connections
+               if {atoms[i].label, atoms[j].label} == {first, second}]
+    return pair
+
+
+def test_bond_deletion_survives_pending_text_that_renumbers_atoms(viewer):
+    pair = bond_between(viewer, 'P1', 'N1')
+    type_into(viewer, with_leading_atom(viewer.editor.editor.toPlainText()))
+
+    viewer.render_widget.bondsDeleted.emit([pair])
+
+    assert labels(viewer)[0] == 'C99'
+    text = viewer.edit_session.document.text.upper()
+    assert 'FREE P1 N1' in text or 'FREE N1 P1' in text
+    assert text.count('FREE ') == 1
+
+
+def test_bond_deletion_is_refused_when_pending_text_removes_its_atom(viewer, monkeypatch):
+    pair = bond_between(viewer, 'P1', 'N1')
+    warnings = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, 'warning',
+                        lambda *args, **kwargs: warnings.append(args))
+    text = viewer.editor.editor.toPlainText()
+    type_into(viewer, text.replace('\nN1    3 ', '\nN9    3 ', 1))
+
+    viewer.render_widget.bondsDeleted.emit([pair])
+
+    assert warnings
+    assert 'N9' in labels(viewer)
+    assert 'FREE ' not in viewer.edit_session.document.text.upper()
+
+
+def test_a_drag_survives_pending_text_that_renumbers_atoms(viewer):
+    edit = scripted_split(loaded_path(viewer))
+    type_into(viewer, with_leading_atom(viewer.editor.editor.toPlainText()))
+
+    viewer.render_widget.modelEdited.emit(edit)
+
+    assert viewer.last_commit_report is not None
+    assert labels(viewer)[0] == 'C99'
+    assert 'C4B' in labels(viewer)
+
+
 # ------------------------------------------------------- shared selection
 
 
