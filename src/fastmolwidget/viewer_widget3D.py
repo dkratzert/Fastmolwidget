@@ -124,6 +124,7 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
 
         # Model editing: every finished drag is written into the SHELX model.
         self._render_widget.modelEdited.connect(self._on_model_edited)
+        self._render_widget.bondsDeleted.connect(self._on_bonds_deleted)
         self._undo_button.clicked.connect(self.undo)
         self._redo_button.clicked.connect(self.redo)
         self._save_model_button.clicked.connect(self._save_model_dialog)
@@ -501,6 +502,42 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
         self._update_edit_controls()
         return label
 
+    def _model_accepts_edit(self, what: str) -> bool:
+        """Whether the model can take an edit now; if not, say why and
+        restore the display, which already shows the edit."""
+        if self._editor.is_refining:
+            # The refined result replaces the model SHELXL was started on,
+            # so anything committed now would be lost (or block the result).
+            reason = 'SHELXL is refining the model. Wait until it has finished.'
+        elif not self._apply_editor_text():
+            # A pending text edit has to reach the model first, or the edit
+            # is committed against a model the user has already moved on from.
+            reason = ('The text in the editor does not parse, so the change '
+                      'cannot be written to the model.')
+        else:
+            return True
+        QtWidgets.QMessageBox.warning(
+            self, 'Cannot change the model', f'{reason}\n\n{what} was discarded.')
+        self._reload_display()
+        return False
+
+    def _on_bonds_deleted(self, pairs) -> None:
+        """Write deleted bonds into the SHELX model as ``FREE`` cards."""
+        session = self._loader.edit_session
+        if session is None or not self._model_accepts_edit('The bond deletion'):
+            return  # not an editable format: the deletion stays visual only
+        self._reloaded_for_edit = False
+        try:
+            session.delete_bonds(pairs, self._loader.atom_sources)
+        except ModelEditError as error:
+            QtWidgets.QMessageBox.warning(
+                self, 'Cannot change the model',
+                f'{error}\n\nThe bond deletion was discarded.')
+        finally:
+            if not self._reloaded_for_edit:
+                self._reload_display()
+            self._update_edit_controls()
+
     def _on_model_edited(self, edit) -> None:
         """Write a finished drag into the SHELX model and redisplay it."""
         session = self._loader.edit_session
@@ -508,27 +545,8 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
             return  # not an editable format: the drag stays visual only
         from fastmolwidget.atoms import HYDROGEN_ELEMENTS
 
-        if self._editor.is_refining:
-            # The refined result replaces the model SHELXL was started on,
-            # so anything committed now would be lost (or block the result).
+        if not self._model_accepts_edit('The drag'):
             self.last_commit_report = None
-            QtWidgets.QMessageBox.warning(
-                self, 'Cannot change the model',
-                'SHELXL is refining the model. Wait until it has finished.'
-                '\n\nThe drag was discarded.')
-            self._reload_display()
-            return
-
-        # A pending text edit has to reach the model before the drag does,
-        # or the drag is committed against a model the user has already
-        # moved on from.
-        if not self._apply_editor_text():
-            self.last_commit_report = None
-            QtWidgets.QMessageBox.warning(
-                self, 'Cannot change the model',
-                'The text in the editor does not parse, so the drag cannot '
-                'be written to the model.\n\nThe drag was discarded.')
-            self._reload_display()
             return
 
         hydrogens = [i for i, atom in enumerate(self._render_widget.atoms)

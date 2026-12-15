@@ -413,6 +413,54 @@ class ModelEditSession:
                     found.append((first, second))
         return found
 
+    def freed_pairs_in(self, sources: Sequence[AtomSource | None]) -> list[tuple[int, int]]:
+        """Displayed bonds removed by a ``FREE`` card, as index pairs.
+
+        ``FREE C1 C2_$1`` removes every displayed bond from a copy of ``C1``
+        to the copy of ``C2`` that ``EQIV $1`` relates to it - in a grown or
+        packed structure that is every symmetry equivalent of the bond.
+        """
+        by_name: dict[str, list[tuple[int, gemmi.Op]]] = {}
+        for index, source in enumerate(sources):
+            if source is not None:
+                by_name.setdefault(source.name.upper(), []).append((index, source.op))
+        found: list[tuple[int, int]] = []
+        for bond in self.shelxfile.atoms.free_bonds:
+            wanted = gemmi.Op(bond.symmop) if bond.symmop else IDENTITY_OP
+            for i, op_i in by_name.get(bond.atom1.fullname_short.upper(), []):
+                for j, op_j in by_name.get(bond.atom2.fullname_short.upper(), []):
+                    if i != j and op_i.inverse().combine(op_j) == wanted:
+                        found.append((i, j))
+        return found
+
+    def delete_bonds(self, bonds: Sequence[tuple[int, int]],
+                     sources: Sequence[AtomSource | None]) -> str:
+        """Write a ``FREE`` card for each displayed bond, as one undo step.
+
+        A bond to a symmetry copy is written as ``FREE C1 C2_$n``, with the
+        ``EQIV`` relating the two displayed copies reused or created.
+
+        :returns: The undo label.
+        :raises ModelEditError: when a bond cannot be expressed; the model is
+            left unchanged.
+        """
+        label = 'Delete bond' if len(bonds) == 1 else f'Delete {len(bonds)} bonds'
+        document = self._document
+        try:
+            with document.batch(label):
+                for i, j in bonds:
+                    first, second = self._source(sources, i), self._source(sources, j)
+                    atom1, atom2 = self._atom(first), self._atom(second)
+                    # combine(), not '*': gemmi's product drops lattice translations.
+                    relative = first.op.inverse().combine(second.op)
+                    document.add_free(atom1.fullname_short, document.name_for_operation(
+                        atom2, symop_to_shelx(relative)))
+        except ModelEditError:
+            raise
+        except Exception as error:
+            raise ModelEditError(str(error) or type(error).__name__) from error
+        return label
+
     # ------------------------------------------------------------ commit
 
     def commit(self, edit: DragEdit, sources: Sequence[AtomSource | None],
@@ -594,8 +642,9 @@ class ModelEditSession:
         into_reference_frame = reference.inverse()
 
         def name_of(atom: Atom, op: gemmi.Op) -> str:
+            # combine(), not '*': gemmi's product drops lattice translations.
             return document.name_for_operation(
-                atom, symop_to_shelx(into_reference_frame * op))
+                atom, symop_to_shelx(into_reference_frame.combine(op)))
 
         first: dict[int, str] = {}
         second: dict[int, str] = {}

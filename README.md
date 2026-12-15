@@ -192,6 +192,7 @@ The widget must have keyboard focus (click on it once) for these shortcuts to wo
 | F3  | Align the view so that the reciprocal axis **c\*** points towards the viewer (requires a unit cell) |
 | Ctrl+Z | 3D viewer: undo the last model edit (see [Writing dragged disorder back](#writing-dragged-disorder-back-to-a-shelx-file)); text undo while the SHELX editor has focus |
 | Ctrl+Y / Ctrl+Shift+Z | 3D viewer: redo (likewise text redo in the editor) |
+| Ctrl+Delete | 3D: delete the selected bonds; for SHELX models the 3D viewer writes `FREE atom1 atom2` (`FREE C1 C2_$n` + `EQIV` for a bond to a symmetry copy) |
 
 > **Note:** The F-key shortcuts are available in both the 2D (`MoleculeWidget`) and 3D (`MoleculeWidget3D`) renderers. They have no effect when no unit cell is loaded (e.g. plain XYZ files).
 
@@ -304,6 +305,7 @@ GLSL shader targets are platform-aware: `#version 120` on macOS (OpenGL 2.1 / GL
 | `atomClicked` | `(label: str)`               | The user clicks on an atom |
 | `bondClicked` | `(label1: str, label2: str)` | The user clicks on a bond  |
 | `modelEdited` | `(edit: DragEdit)`           | A disorder or single-atom drag finished and changed the model |
+| `bondsDeleted` | `(pairs: list[tuple[int, int]])` | 3D only: Ctrl+Delete removed the selected bonds (atom-index pairs) |
 
 #### Data Methods
 

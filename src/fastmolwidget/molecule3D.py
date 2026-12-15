@@ -43,6 +43,8 @@ Mouse controls
 * **Ctrl + scroll wheel** – raise / lower the residual-density contour level.
 * **Left click** – select atom or bond; emit ``atomClicked`` / ``bondClicked``.
 * **Ctrl + left click** – add to / remove from selection.
+* **Ctrl + Delete** – delete the selected bonds (``remove_bonds``); emits
+  ``bondsDeleted`` with their atom-index pairs.
 * **Ctrl + left drag** (starting on an atom) – interactively drag the
   disordered fragment beyond the currently selected anchor atoms to
   reposition it, guided by a residual-density map towards the alternate-site
@@ -411,6 +413,9 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
     #: Emitted once per finished drag that changed the model, with a
     #: :class:`~fastmolwidget.disorder_drag.DragEdit` describing the change.
     modelEdited = QtCore.Signal(object)
+    #: Emitted after Ctrl+Delete removed bonds, with their ``(i, j)`` atom
+    #: index pairs.
+    bondsDeleted = QtCore.Signal(object)
 
     # Vertical half-extent multiplier used for orthographic framing.
     _ORTHO_VIEW_MARGIN: float = 1.6
@@ -441,6 +446,9 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
         self.show_hydrogens_flag: bool = True
         self.selected_atoms: set[str] = set()
         self.selected_bonds: set[tuple[str, str]] = set()
+        #: Atom indices of each clicked bond; labels alone are ambiguous
+        #: once symmetry copies are shown.
+        self._picked_bond_indices: dict[tuple[str, str], tuple[int, int]] = {}
 
         # ---- Part filter -------------------------------------------------
         #: Frozenset of all disorder-part numbers in the current atom list.
@@ -1744,6 +1752,7 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
             self.atoms.append(a3d)
 
         self.connections = self._get_conntable()
+        self._picked_bond_indices.clear()
 
         self.available_parts = frozenset(a.part for a in self.atoms)
         self._visible_parts = None
@@ -2210,15 +2219,39 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
         self.update()
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
-        """Handle key-press events for real-space axis alignment (F1=a, F2=b, F3=c)."""
+        """F1/F2/F3 align to the a/b/c axis; Ctrl+Delete deletes selected bonds."""
         if event.key() == Qt.Key.Key_F1:
             self._align_to_reciprocal_axis(0)
         elif event.key() == Qt.Key.Key_F2:
             self._align_to_reciprocal_axis(1)
         elif event.key() == Qt.Key.Key_F3:
             self._align_to_reciprocal_axis(2)
+        elif (event.key() == Qt.Key.Key_Delete
+              and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self.delete_selected_bonds()
         else:
             super().keyPressEvent(event)
+
+    def remove_bonds(self, pairs) -> None:
+        """Stop drawing the bonds between the given ``(i, j)`` atom indices."""
+        drop = {frozenset(pair) for pair in pairs}
+        kept = tuple(c for c in self.connections if frozenset(c) not in drop)
+        if len(kept) == len(self.connections):
+            return
+        self.connections = kept
+        self._build_geometry()
+        self.update()
+
+    def delete_selected_bonds(self) -> None:
+        """Remove the selected bonds and emit ``bondsDeleted``."""
+        pairs = [self._picked_bond_indices[bond] for bond in self.selected_bonds
+                 if bond in self._picked_bond_indices]
+        self.selected_bonds.clear()
+        if not pairs:
+            self.update()
+            return
+        self.remove_bonds(pairs)
+        self.bondsDeleted.emit(pairs)
 
     def save_image(self, filename: Path, image_scale: float = 1.5) -> None:
         """Save the current view to an image file."""
@@ -2584,6 +2617,7 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
         # Atom pass — shared with middle-click centring.
         best_atom, best_t = self._pick_atom_at(sx, sy, mv=mv)
         best_bond: tuple[str, str] | None = None
+        best_bond_indices: tuple[int, int] = (0, 0)
 
         # Compare atom and bond hits in the same view-space t units.
         for n1, n2 in self.connections:
@@ -2595,6 +2629,7 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
             if t is not None and t < best_t:
                 best_t = t
                 best_bond = tuple(sorted((at1.label, at2.label)))  # type: ignore[assignment]
+                best_bond_indices = (n1, n2)
                 best_atom = None
 
         ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
@@ -2613,6 +2648,7 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
             self.atomClicked.emit(best_atom.label)
 
         elif best_bond is not None:
+            self._picked_bond_indices[best_bond] = best_bond_indices
             if ctrl:
                 if best_bond in self.selected_bonds:
                     self.selected_bonds.discard(best_bond)

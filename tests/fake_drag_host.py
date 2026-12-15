@@ -114,6 +114,10 @@ class FakeRenderer(DisorderDragMixin):
     def _add_connections(self, edges) -> None:
         self.connections = tuple(self.connections) + tuple(edges)
 
+    def remove_bonds(self, pairs) -> None:
+        drop = {frozenset(pair) for pair in pairs}
+        self.connections = tuple(c for c in self.connections if frozenset(c) not in drop)
+
     def _apply_drag_positions(self, positions) -> None:
         for index, position in positions.items():
             self.positions[index] = np.asarray(position, dtype=float)

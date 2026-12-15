@@ -2456,3 +2456,27 @@ def test_drag_frames_rebuild_density_immediately_outside_a_drag():
     )
     assert len(rebuilds) == 1
     assert widget._density_needs_rebuild is False
+
+
+def test_ctrl_delete_deletes_the_selected_bond_and_writes_free():
+    from qtpy.QtCore import Qt
+
+    viewer = MoleculeViewer3DWidget()
+    viewer.load_file(data / 'BB_LJ45_a.res')
+    widget = viewer.render_widget
+
+    def platinum_carbon():
+        return [(i, j) for i, j in widget.connections
+                if {widget.atoms[i].label, widget.atoms[j].label} == {'PT1', 'C11'}]
+
+    (pair,) = platinum_carbon()
+    key = ('C11', 'PT1')
+    widget.selected_bonds = {key}
+    widget._picked_bond_indices[key] = pair
+    widget.keyPressEvent(QtGui.QKeyEvent(
+        QtCore.QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier))
+
+    assert platinum_carbon() == []
+    assert 'FREE PT1 C11' in viewer.edit_session.document.text.upper()
+    viewer.undo()
+    assert len(platinum_carbon()) == 1

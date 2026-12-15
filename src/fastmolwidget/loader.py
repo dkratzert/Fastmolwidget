@@ -262,6 +262,11 @@ class MoleculeLoader:
         register = getattr(self._widget, 'register_disorder_pairs', None)
         if register is not None:
             register(session.pairs_in(self._atom_sources))
+        remove_bonds = getattr(self._widget, 'remove_bonds', None)
+        if remove_bonds is not None:
+            freed = session.freed_pairs_in(self._atom_sources)
+            if freed:
+                remove_bonds(freed)
 
     @staticmethod
     def _compute_grown_atoms_shelx(path: Path | Shelxfile) -> list:

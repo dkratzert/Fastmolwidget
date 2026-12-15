@@ -258,9 +258,13 @@ class TestSpecialPositions:
         assert by_name(shx, 'N3B').sof == pytest.approx(-(10 * fvar + 1 / 3), abs=1e-4)
         assert any('Special position' in m for m in report.messages)
 
-    def test_grown_images_are_written_explicitly(self, tmp_path):
+    @pytest.mark.parametrize(('x_carbon', 'operation'), [
+        (0.075, '-X, -Y, -Z'),
+        (0.425, '-X+1, -Y, -Z'),  # across the cell edge: the shift must survive
+    ])
+    def test_grown_images_are_written_explicitly(self, tmp_path, x_carbon, operation):
         res = tmp_path / 'inv.res'
-        res.write_text(INVERSION_RES)
+        res.write_text(INVERSION_RES.replace('0.075000', f'{x_carbon:.6f}'))
         host, loader = load(res)
         loader.set_grow(True)
         assert host.labels == ['C1', 'CL1', 'C1', 'CL1']
@@ -274,7 +278,7 @@ class TestSpecialPositions:
             assert atom.occupancy == pytest.approx(0.5)
         for atom in part_two:
             assert atom.occupancy == pytest.approx(0.25)  # (1 - 0.5) / 2 images
-        assert 'EQIV $1 -X, -Y, -Z' in loader.edit_session.document.text
+        assert f'EQIV $1 {operation}' in loader.edit_session.document.text
         assert 'SADI 0.02 C1A C1A_$1 C1B C1C' in report.restraints
 
 
@@ -389,3 +393,50 @@ def test_a_moiety_whose_afix_is_closed_after_a_comment_can_be_split():
     # Both AFIX 23 groups survived intact, riders next to their pivot.
     assert by_name(shx, 'H1AA').afix.mn == 23
     assert by_name(shx, 'H1AB').afix.mn == 23
+
+
+# ---------------------------------------------------------------- FREE
+
+def bonds_between(host: FakeRenderer, first: str, second: str) -> list[tuple[int, int]]:
+    return [(i, j) for i, j in host.connections
+            if {host.labels[i], host.labels[j]} == {first, second}]
+
+
+def test_deleting_a_bond_writes_free_and_hides_it():
+    host, loader = load(DATA / 'BB_LJ45_a.res')
+    (bond,) = bonds_between(host, 'PT1', 'C11')
+
+    loader.edit_session.delete_bonds([bond], loader.atom_sources)
+    loader.reload()
+
+    assert 'FREE PT1 C11' in loader.edit_session.document.text.upper()
+    assert bonds_between(host, 'PT1', 'C11') == []
+    assert bonds_between(host, 'C11', 'O2')  # nothing else went
+    loader.edit_session.undo()
+    loader.reload()
+    assert bonds_between(host, 'PT1', 'C11')
+
+
+@pytest.mark.parametrize(('x_carbon', 'operation'), [
+    (0.075, '-X, -Y, -Z'),
+    (0.425, '-X+1, -Y, -Z'),  # the lattice translation must survive
+])
+def test_deleting_a_bond_to_a_symmetry_image_writes_eqiv(tmp_path, x_carbon, operation):
+    res = tmp_path / 'inv.res'
+    res.write_text(INVERSION_RES.replace('0.075000', f'{x_carbon:.6f}'))
+    host, loader = load(res)
+    loader.set_grow(True)
+    (bond,) = bonds_between(host, 'C1', 'C1')
+
+    loader.edit_session.delete_bonds([bond], loader.atom_sources)
+    loader.reload()
+
+    text = loader.edit_session.document.text.upper()
+    assert f'EQIV $1 {operation}' in text
+    assert 'FREE C1 C1_$1' in text
+    assert bonds_between(host, 'C1', 'C1') == []
+    assert len(bonds_between(host, 'C1', 'CL1')) == 2
+    # Still hidden after toggling grow, and in the asymmetric unit alone.
+    loader.set_grow(False)
+    loader.set_grow(True)
+    assert bonds_between(host, 'C1', 'C1') == []
