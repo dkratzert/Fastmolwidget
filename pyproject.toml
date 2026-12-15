@@ -24,7 +24,7 @@ dependencies = [
     "gemmi>=0.7.5",
     "numpy>=2.2.0",
     "qtpy>=2.4.3",
-    "shelxfile>=31",
+    "shelxfile>=33",
 ]
 
 [project.optional-dependencies]
@@ -34,7 +34,7 @@ pyside6 = [
     "pyside6-essentials>=6.12.0; python_version >= '3.15'",
 ]
 pyqt6 = [
-    "pyqt6>=6.9.0",
+    "pyqt6>=6.11.0",
 ]
 gl3d = [
     "PyOpenGL>=3.1.7",
@@ -103,6 +103,11 @@ build-backend = "setuptools.build_meta"
 [tool.uv]
 # gemmi 0.7.5 has no cp315 wheels and its sdist does not build with nanobind 3.
 build-constraint-dependencies = ["nanobind<3"]
+# Its bundled zlib reaches a `#warning` when C11 atomics are missing, which
+# MSVC 14.5x rejects as error C1188 unless compiling C23 (/std:clatest).
+# MSVC still defines __STDC_NO_ATOMICS__ then, so on Windows zlib's one-time
+# CRC table init is not thread-safe; GCC/Clang get real atomics.
+config-settings-package = { gemmi = { "cmake.define.CMAKE_C_STANDARD" = "23" } }
 
 [tool.setuptools.packages.find]
 where = ["src"]
