@@ -75,13 +75,17 @@ class DisorderDragMixin(_Base):
         self._dragged_atoms_are_isotropic = True
         #: The active moiety drag session, or ``None`` between drags.
         self._disorder_drag_session: MoietyDragSession | None = None
-        #: Cached dedicated density map (flattened isotropic ADPs) used only
-        #: for snapping a dragged moiety - separate from the displayed map.
+        #: Cached dedicated density map (moiety ADPs flattened isotropic) used
+        #: only for snapping a dragged moiety - separate from the displayed map.
         self._disorder_density_guide = None
+        #: The labels whose ADPs the cached (or pending) guide flattens.
+        self._disorder_density_guide_key: frozenset[str] | None = None
         #: The worker thread building that guide, or ``None`` when idle.  The
         #: map is computed off the UI thread so the first frame of a drag is
         #: not blocked on a full structure-factor summation and FFT.
         self._disorder_density_thread = None
+        #: The generation the worker thread above was started for.
+        self._disorder_density_thread_generation = -1
         #: Bumped whenever the guide is invalidated, so a computation still in
         #: flight for the previous model/reflections discards its stale result.
         self._disorder_density_generation = 0
@@ -314,7 +318,7 @@ class DisorderDragMixin(_Base):
 
         session = build_drag_session(
             connections, positions, anchor_indices, drag_grabbed_index,
-            density=self._get_disorder_density_guide(),
+            density=self._get_disorder_density_guide(self._model_labels_of(moiety)),
             masses={i: atomic_mass(t) for i, t in enumerate(types)},
             riding_atoms=riding_atoms(types, [positions[i] for i in range(count)],
                                       connections),
@@ -510,8 +514,22 @@ class DisorderDragMixin(_Base):
     # Density guidance
     # ------------------------------------------------------------------
 
-    def _get_disorder_density_guide(self):
-        """Return the flattened-ADP snapping guide, computing it in the
+    def _model_labels_of(self, moiety: set[int]) -> frozenset[str]:
+        """Labels of the model atoms *moiety* stands for (upper case).
+
+        A part-2 copy made by a split is not in the model the guide is computed
+        from, so the original it was split from is named as well.
+        """
+        original_of = {copy: original for original, copy in self._disorder_duplicate_of.items()}
+        labels: set[str] = set()
+        for index in moiety:
+            labels.add(self._drag_atom_label(index).upper())
+            if index in original_of:
+                labels.add(self._drag_atom_label(original_of[index]).upper())
+        return frozenset(labels)
+
+    def _get_disorder_density_guide(self, flatten_labels=None):
+        """Return the snapping guide for a moiety, computing it in the
         background when it is not ready yet.
 
         The guide is a full residual-density map (a structure-factor summation
@@ -524,44 +542,50 @@ class DisorderDragMixin(_Base):
         on a fraction of a second later, once the worker has filled in the
         active session's ``density`` attribute.
 
-        Uses the same model/reflection sources as the displayed residual
-        density (``_density_sources``, from
-        :class:`~fastmolwidget.molecule_base.ModelSourceMixin`), but with every
-        ADP forced isotropic (see
-        :func:`~fastmolwidget.density.force_isotropic_adps`) so a refined ADP
-        does not bias the shape of the alternate-site peak.  Stays ``None`` for
-        the whole drag when no model or reflections are available or the map
-        cannot be computed.
+        Uses the same sources as the displayed residual density, but with the
+        ADPs of *flatten_labels* - the dragged moiety - forced isotropic (see
+        :func:`~fastmolwidget.density.force_isotropic_adps`).  Every other atom
+        keeps its refined ADP: a flattened heavy anchor (a metal) leaves a huge
+        residual that pulls the moiety onto it.  ``None`` flattens every atom.
+        One map is cached; another moiety computes a new one.
         """
-        if self._disorder_density_guide is not None:
-            return self._disorder_density_guide
-        self._start_disorder_density_guide()
-        return None
+        key = None if flatten_labels is None else frozenset(
+            label.upper() for label in flatten_labels)
+        if key != self._disorder_density_guide_key:
+            self._invalidate_disorder_density_guide()
+            self._disorder_density_guide_key = key
+        if self._disorder_density_guide is None:
+            self._start_disorder_density_guide()
+        return self._disorder_density_guide
 
     def _start_disorder_density_guide(self) -> None:
         """Start (or leave running) the background guide computation."""
         import threading
 
+        generation = self._disorder_density_generation
         thread = self._disorder_density_thread
-        if thread is not None and thread.is_alive():
+        if (thread is not None and thread.is_alive()
+                and self._disorder_density_thread_generation == generation):
             return  # already being computed
         thread = threading.Thread(
             target=self._compute_disorder_density_guide,
-            args=(self._disorder_density_generation,),
+            args=(generation, self._disorder_density_guide_key),
             name='disorder-density-guide',
             daemon=True,
         )
         self._disorder_density_thread = thread
+        self._disorder_density_thread_generation = generation
         thread.start()
 
-    def _compute_disorder_density_guide(self, generation: int) -> None:
+    def _compute_disorder_density_guide(self, generation: int, flatten_labels=None) -> None:
         """Worker body: build the guide and attach it to the live drag.
 
         Runs off the UI thread.  *generation* is the invalidation token that
         was current when the thread started; the result is thrown away if the
-        model or reflections changed meanwhile (see
+        model, the reflections or the moiety changed meanwhile (see
         :meth:`_invalidate_disorder_density_guide`), so a stale map is never
-        cached or wired into a session.
+        cached or wired into a session.  *flatten_labels* are the atoms whose
+        ADPs are flattened, ``None`` for all.
         """
         from fastmolwidget.density import calculate_residual_density
         from fastmolwidget.disorder_drag import DEFAULT_ISO_U, DensityGuide
@@ -570,6 +594,7 @@ class DisorderDragMixin(_Base):
             model, reflections = self._density_sources(None, None)
             density_map = calculate_residual_density(
                 model, reflections, iso_u_override=DEFAULT_ISO_U,
+                iso_u_labels=flatten_labels,
             )
             guide = DensityGuide.from_map(density_map)
         except Exception:  # noqa: BLE001 - guidance is optional

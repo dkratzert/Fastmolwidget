@@ -1329,3 +1329,53 @@ def test_invalidating_the_guide_discards_an_in_flight_result():
     host._compute_disorder_density_guide(generation)
     assert host._disorder_density_guide is None
 
+
+
+def test_snapping_guide_keeps_refined_adps_outside_the_moiety():
+    """A heavy anchor must not be flattened in the snapping map.
+
+    ``BB_LJ45_a.res``: Pt1 fixed, O2 dragged onto its alternate-site peak.
+    With every ADP forced isotropic the map has an ~80 e/A^3 residual on the Pt
+    and a ripple at the Pt-C bond length, which pulled C11B up to 2 A away
+    from its own peak, round the metal.  Only the dragged moiety may be
+    flattened.
+    """
+    pytest.importorskip('fastmolwidget.density_cpp')
+    from fake_drag_host import FakeRenderer
+
+    from fastmolwidget.loader import MoleculeLoader
+
+    path = 'tests/test-data/BB_LJ45_a.res'
+
+    class GuidedRenderer(FakeRenderer):
+        requested: frozenset[str] | None = None
+
+        def _density_sources(self, model=None, reflections=None):
+            return path, None
+
+        def _get_disorder_density_guide(self, flatten_labels=None):
+            self.requested = frozenset(flatten_labels)
+            self._compute_disorder_density_guide(
+                self._disorder_density_generation, self.requested)
+            return self._disorder_density_guide
+
+    host = GuidedRenderer()
+    MoleculeLoader(host).load_file(path)
+    platinum = host.positions[host.index('PT1')]
+    o2 = host.index('O2')
+    o2_peak = np.array([5.27, 5.29, 8.32])
+    c11_peak = np.array([4.82, 6.57, 9.03])
+
+    host.pick = o2
+    start = host.positions[o2].copy()
+    assert host.try_start_moiety_drag(0.0, 0.0, {'PT1'})
+    assert {'C11', 'O2', 'C12'} <= host.requested
+    assert 'PT1' not in host.requested
+    for step in range(1, 31):
+        host.target = start + (o2_peak - start) * step / 30
+        host.update_moiety_drag(0.0, 0.0)
+    host.end_drag()
+
+    c11b = host.positions[host.index('C11B')]
+    assert np.linalg.norm(c11b - platinum) == pytest.approx(2.05, abs=0.05)
+    assert np.linalg.norm(c11b - c11_peak) < 0.3

@@ -1047,6 +1047,18 @@ def test_force_isotropic_adps_keeps_positions_and_elements(shelx_structure):
         assert flattened.occ == pytest.approx(original.occ)
 
 
+def test_force_isotropic_adps_only_flattens_the_given_labels(shelx_structure):
+    first = shelx_structure.sites[0].label
+    flat = force_isotropic_adps(shelx_structure, 0.045, labels={first.lower()})
+    for original, flattened in zip(shelx_structure.sites, flat.sites):
+        if original.label == first:
+            assert flattened.aniso.u11 == 0.0
+            assert flattened.u_iso == pytest.approx(0.045)
+        else:
+            assert flattened.aniso.u11 == pytest.approx(original.aniso.u11)
+            assert flattened.u_iso == pytest.approx(original.u_iso)
+
+
 def test_calculate_residual_density_accepts_iso_u_override():
     """A dedicated map for disorder-fitting: same reflections, flattened ADPs."""
     normal = calculate_residual_density(RES, HKL)

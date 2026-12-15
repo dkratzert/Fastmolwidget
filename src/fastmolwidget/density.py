@@ -17,7 +17,7 @@ cleanly. This module is Qt-free.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from math import cos, radians, sin, sqrt
 from pathlib import Path
@@ -922,6 +922,7 @@ def calculate_residual_density(
     d_min: float | None = None,
     weak_weight: float = DEFAULT_WEAK_WEIGHT,
     iso_u_override: float | None = None,
+    iso_u_labels: Iterable[str] | None = None,
 ) -> ResidualDensityMap:
     """Compute a residual (Fo−Fc) density map from a model and reflection data.
 
@@ -945,6 +946,8 @@ def calculate_residual_density(
         moiety fitting, where refined ADPs would otherwise bias the shape of
         the alternate-site peak.  ``None`` (the default) uses the model's own
         ADPs.
+    :param iso_u_labels: Restricts *iso_u_override* to the sites with these
+        labels (the disordered moiety); ``None`` applies it to every site.
     :returns: The computed map.
     :raises FileNotFoundError: If *hkl_path* is ``None`` and no reflection
         data could be found for the model.
@@ -954,7 +957,7 @@ def calculate_residual_density(
     model = model_path if _is_model_object(model_path) else Path(model_path)
     structure, params = _load_model(model)
     if iso_u_override is not None:
-        structure = force_isotropic_adps(structure, iso_u_override)
+        structure = force_isotropic_adps(structure, iso_u_override, iso_u_labels)
     if structure.spacegroup is None:
         raise ValueError(
             f'Could not determine the space group of {_source_name(model)}')
@@ -1135,22 +1138,31 @@ def _load_model(source: ModelSource) -> tuple[gemmi.SmallStructure, ShelxParamet
 
 def force_isotropic_adps(
     structure: gemmi.SmallStructure, u_iso: float,
+    labels: Iterable[str] | None = None,
 ) -> gemmi.SmallStructure:
-    """Return a copy of *structure* with every site forced isotropic at *u_iso*.
+    """Return a copy of *structure* with sites forced isotropic at *u_iso*.
 
     Used to compute a residual-density map for interactively fitting a
     disorder moiety: a refined ADP tends to "suction" the electron density of
     its own disorder partner into itself, distorting or hiding the very peak
-    the map is meant to reveal.  Flattening every atom to the same small,
+    the map is meant to reveal.  Flattening those atoms to the same small,
     plausible ``U`` (0.04-0.05 Å² is a typical well-behaved value) removes that
     bias so the alternate-site peak shows its own shape.
 
+    Restrict the flattening to the disordered atoms with *labels* whenever
+    they are known.  Forcing a *heavy* atom to a ``U`` it was not refined at
+    leaves a residual of the order of its atomic number on and around it -
+    82 e/Å³ on the Pt of ``BB_LJ45_a.res``, with a ripple 2 Å out - which
+    swamps every genuine disorder peak nearby.
+
     :param structure: The structure to copy (not modified in place).
-    :param u_iso: The isotropic displacement parameter to assign to every
-        site, in Å².
+    :param u_iso: The isotropic displacement parameter to assign, in Å².
+    :param labels: Site labels to flatten (case-insensitive).  ``None``
+        flattens every site; labels not in *structure* are ignored.
     :returns: A new :class:`gemmi.SmallStructure` with the same sites,
         occupancies and symmetry, but flattened ADPs.
     """
+    wanted = None if labels is None else {label.upper() for label in labels}
     flat = gemmi.SmallStructure()
     flat.name = structure.name
     flat.cell = structure.cell
@@ -1158,8 +1170,9 @@ def force_isotropic_adps(
     flat.wavelength = structure.wavelength
     for site in structure.sites:
         new_site = site.clone()
-        new_site.aniso = gemmi.SMat33d(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        new_site.u_iso = u_iso
+        if wanted is None or site.label.upper() in wanted:
+            new_site.aniso = gemmi.SMat33d(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            new_site.u_iso = u_iso
         flat.add_site(new_site)
     # The structure-factor calculator reads symmetry from the cell images,
     # not from the space group alone (see small_structure_from_shelx); a

@@ -98,7 +98,7 @@ class FakeRenderer(DisorderDragMixin):
     def _drag_target(self, x: float, y: float):
         return self.target
 
-    def _get_disorder_density_guide(self):
+    def _get_disorder_density_guide(self, flatten_labels=None):
         return None
 
     def _set_atom_part(self, index: int, part: int) -> None:
