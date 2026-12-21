@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import string
+from fractions import Fraction
 from math import sqrt, radians, cos, sin
 
 import numpy as np
