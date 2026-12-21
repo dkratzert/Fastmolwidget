@@ -65,6 +65,9 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
 
         # ── SHELX text editor ────────────────────────────────────────────────
         self._editor = ShelxEditorWidget()
+        editor_font = QtGui.QFont(self._editor.editor.font())
+        editor_font.setPointSize(editor_font.pointSize() + 4)
+        self._editor.editor.setFont(editor_font)
         # Nothing is loaded yet, so there is no document to edit.
         self._editor.setEnabled(False)
         #: The document both views are bound to, or ``None``.
@@ -101,6 +104,8 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
         self._undo_button = QtWidgets.QPushButton("Undo")
         self._redo_button = QtWidgets.QPushButton("Redo")
         self._save_model_button = QtWidgets.QPushButton("Save Model…")
+        self._riding_h_button = QtWidgets.QPushButton("Add Riding H")
+        self._remove_h_button = QtWidgets.QPushButton("Remove H")
         self._init_density_controls()
 
         # "Hide Hydrogens" unchecked -> visible by default.
@@ -128,6 +133,8 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
         self._undo_button.clicked.connect(self.undo)
         self._redo_button.clicked.connect(self.redo)
         self._save_model_button.clicked.connect(self._save_model_dialog)
+        self._riding_h_button.clicked.connect(self._add_riding_hydrogens)
+        self._remove_h_button.clicked.connect(self._remove_hydrogens)
         #: What the last committed edit reported (restraints, messages).
         self.last_commit_report: CommitReport | None = None
         self._shortcuts = []
@@ -208,6 +215,8 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
         control_bar.addWidget(self._open_file_button)
         control_bar.addWidget(self._undo_button)
         control_bar.addWidget(self._redo_button)
+        control_bar.addWidget(self._riding_h_button)
+        control_bar.addWidget(self._remove_h_button)
         control_bar.addWidget(self._grow_checkbox)
         control_bar.addWidget(self._pack_checkbox)
         control_bar.addWidget(self._adp_checkbox)
@@ -592,9 +601,47 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
         self._redo_button.setToolTip(
             f'Redo {session.redo_label} (Ctrl+Y)' if can_redo else 'Nothing to redo')
         self._save_model_button.setEnabled(session is not None and not refining)
+        self._riding_h_button.setEnabled(session is not None and not refining)
+        self._remove_h_button.setEnabled(session is not None and not refining)
+        self._remove_h_button.setToolTip(
+            'Remove explicit hydrogen and deuterium atoms with their AFIX groups'
+            if session is not None else 'Only SHELX .res/.ins models can be edited')
+        self._riding_h_button.setToolTip(
+            'Place riding hydrogen atoms directly from local geometry'
+            if session is not None else 'Only SHELX .res/.ins models support AFIX')
         self._save_model_button.setToolTip(
             'Write the edited model as a SHELX .ins file' if session is not None
             else 'Only SHELX .res/.ins models can be edited and saved')
+
+    def _add_riding_hydrogens(self) -> None:
+        session = self._loader.edit_session
+        if session is None or self._render_widget.drag_in_progress:
+            return
+        if not self._model_accepts_edit('Adding riding hydrogens'):
+            return
+        try:
+            count = session.add_riding_hydrogens(density_map=self._render_widget.residual_density_map)
+        except ModelEditError as error:
+            QtWidgets.QMessageBox.warning(self, 'Cannot add riding hydrogens', str(error))
+            return
+        if not count:
+            QtWidgets.QMessageBox.information(
+                self, 'Add Riding H', 'No unambiguous sites without hydrogen or HFIX were found.')
+
+    def _remove_hydrogens(self) -> None:
+        session = self._loader.edit_session
+        if session is None or self._render_widget.drag_in_progress:
+            return
+        if not self._model_accepts_edit('Removing hydrogens'):
+            return
+        try:
+            count = session.remove_hydrogens()
+        except ModelEditError as error:
+            QtWidgets.QMessageBox.warning(self, 'Cannot remove hydrogens', str(error))
+            return
+        message = (f'Removed {count} hydrogen or deuterium atom(s).'
+                   if count else 'No explicit hydrogen or deuterium atoms were found.')
+        QtWidgets.QMessageBox.information(self, 'Remove H', message)
 
     def _save_model_dialog(self) -> None:
         session = self._loader.edit_session

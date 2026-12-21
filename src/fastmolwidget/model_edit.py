@@ -50,6 +50,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from shelxfile.atoms.atom import Atom
     from shelxfile.edit import ShelxDocument
 
+    from fastmolwidget.density import ResidualDensityMap
     from fastmolwidget.disorder_drag import DragEdit, DragSplit
     from fastmolwidget.sdm import Atomtuple
 
@@ -278,6 +279,143 @@ class ModelEditSession:
     @property
     def pairs(self) -> tuple[SplitPair, ...]:
         return self._pairs
+
+    def add_carbon_hfix(self) -> int:
+        """Insert HFIX cards for unambiguous carbon sites as one undo step."""
+        from fastmolwidget.shelx_hfix import plan_carbon_hfix
+
+        try:
+            assignments, multiplicity = plan_carbon_hfix(self.document)
+        except ValueError as error:
+            raise ModelEditError(str(error)) from error
+        if not assignments:
+            return 0
+
+        unit = self.shelxfile.unit
+        if unit is None or (unit_line := self.document.line_of(unit)) is None:
+            raise ModelEditError('Cannot insert HFIX without a SHELX UNIT instruction.')
+        lines = self.document.text.splitlines()
+        end = self._shelx_card_end(lines, unit_line)
+        lines[end:end] = [f'HFIX {code} {name}' for code, name in assignments]
+        if not self.shelxfile.sfac_table.has_element('H'):
+            hydrogens_per_site = {13: 1, 23: 2, 43: 1, 137: 3, 163: 1}
+            total = multiplicity * sum(hydrogens_per_site[code] for code, _ in assignments)
+            self._add_hydrogen_sfac(lines, total)
+        self._apply_hydrogen_text(lines, 'Add carbon HFIX')
+        return len(assignments)
+
+    def add_riding_hydrogens(self, *, density_map: ResidualDensityMap | None = None) -> int:
+        """Insert explicit AFIX hydrogen groups as one undoable edit."""
+        from fastmolwidget.shelx_hfix import plan_riding_hydrogens
+
+        try:
+            groups, multiplicity = plan_riding_hydrogens(self.document, density_map=density_map)
+        except ValueError as error:
+            raise ModelEditError(str(error)) from error
+        if not groups:
+            return 0
+
+        lines = self.document.text.splitlines()
+        total = sum(len(group.positions) for group in groups)
+        sfac = self.shelxfile.sfac_table
+        existing_h = sfac.has_element('H')
+        hydrogen_sfac = self.shelxfile.elem2sfac('H') if existing_h else len(sfac.elements_list) + 1
+        names = {atom.fullname.upper() for atom in self.shelxfile.atoms}
+        next_name: dict[int, int] = {}
+        blocks = []
+        for group in groups:
+            parent = group.parent
+            line = self.document.line_of(parent)
+            if line is None:
+                raise ModelEditError(f'Cannot locate the model line for {parent.fullname_short}.')
+            resi = parent.resinum
+            number = next_name.get(resi, 1)
+            cards = [f'AFIX {group.afix}']
+            for position in group.positions:
+                while f'H{number}_{resi}' in names:
+                    number += 1
+                if number > 999:
+                    raise ModelEditError(f'No unused H atom numbers remain in residue {resi}.')
+                cards.append(
+                    f'H{number} {hydrogen_sfac} {position.x:.6f} {position.y:.6f} '
+                    f'{position.z:.6f} {parent.sof:.8g} {group.uiso:g}')
+                number += 1
+            next_name[resi] = number
+            blocks.append((self._shelx_card_end(lines, line), [*cards, 'AFIX 0']))
+
+        for end, cards in sorted(blocks, reverse=True):
+            lines[end:end] = cards
+        if not existing_h:
+            unit_hydrogens = multiplicity * sum(g.parent.occupancy * len(g.positions) for g in groups)
+            self._add_hydrogen_sfac(lines, unit_hydrogens)
+        self._apply_hydrogen_text(lines, 'Add riding hydrogens')
+        return total
+
+    def remove_hydrogens(self) -> int:
+        """Remove explicit H/D and their AFIX groups as one undoable edit."""
+        from shelxfile.edit.brackets import BracketResolver
+        from shelxfile.edit.cascade import CascadeEngine
+        from shelxfile.edit.eqiv_cleanup import EqivCleaner
+        from shelxfile.edit.reports import RemovalReason
+        from shelxfile.shelx.cards import AFIX
+
+        from fastmolwidget.atoms import HYDROGEN_ELEMENTS
+
+        atoms = [a for a in self.shelxfile.atoms
+                 if not a.symmgen and not a.qpeak and a.element.upper() in HYDROGEN_ELEMENTS]
+        if not atoms:
+            return 0
+        targets = {id(a) for a in atoms}
+        graph = self.document.graph
+        engine = CascadeEngine(self.shelxfile, graph)
+        plan = engine.plan(atoms)
+        if plan.atoms.keys() - targets:
+            raise ModelEditError('Removing hydrogen would invalidate an AFIX group containing other atoms.')
+
+        # The general cascade can remove the next AFIX as a group closer.
+        # Only remove H-only groups and resets made redundant by their removal.
+        plan.cards = {key: entry for key, entry in plan.cards.items() if not isinstance(entry[0], AFIX)}
+        active = removed = False
+        for scope in BracketResolver(self.shelxfile).afix_scopes():
+            if scope.is_reset:
+                if removed and not active:
+                    plan.add_card(scope.card, RemovalReason.REQUESTED)
+                active = removed = False
+            elif scope.members and all(id(a) in targets for a in scope.members):
+                plan.add_card(scope.card, RemovalReason.REQUESTED)
+                for atom in scope.members:
+                    if atom.afix is not None and atom.afix.mn:
+                        plan.add_card(atom.afix, RemovalReason.REQUESTED)
+                removed = True
+            else:
+                active, removed = True, False
+
+        with self.document.batch('Remove hydrogens'):
+            report = engine.apply(plan)
+            graph.rebuild()
+            EqivCleaner(self.shelxfile, graph).remove_orphans(report)
+            self.document.invalidate()
+        return len(atoms)
+
+    @staticmethod
+    def _shelx_card_end(lines: list[str], start: int) -> int:
+        end = start + 1
+        while end < len(lines) and lines[end - 1].split('!', 1)[0].rstrip().endswith('='):
+            end += 1
+        return end
+
+    def _add_hydrogen_sfac(self, lines: list[str], total: float) -> None:
+        unit = self.shelxfile.unit
+        if unit is None or (start := self.document.line_of(unit)) is None:
+            raise ModelEditError('Cannot add hydrogen to SFAC without a SHELX UNIT instruction.')
+        end = self._shelx_card_end(lines, start)
+        unit_values = ' '.join(f'{value:g}' for value in unit.values)
+        lines[start:end] = ['SFAC H', f'UNIT {unit_values} {total:.8g}']
+
+    def _apply_hydrogen_text(self, lines: list[str], label: str) -> None:
+        attempt = self.document.apply_text('\n'.join(lines) + '\n', label=label)
+        if attempt.document is None:
+            raise ModelEditError(attempt.error or 'The model with the hydrogen edit could not be parsed.')
 
     @property
     def is_modified(self) -> bool:

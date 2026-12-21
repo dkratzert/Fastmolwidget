@@ -789,6 +789,24 @@ one undo step. That model is what the viewer shows from then on, so the edits
 survive **Grow** and **Pack Unit Cell**. **Save Model…** writes it as
 `<basename>.ins`. CIF and XYZ files can still be dragged, but only visually.
 
+**Add Riding H** places explicit hydrogen atoms and `AFIX` groups in
+the editor immediately, without running SHELXL. It handles clear carbon
+sites (including heteroaromatic C–H, platinum alkyls, aldehydes, and terminal
+vinyl groups with a defined plane), amides, carboxylic acids, and alcohols with
+a clear local hydrogen-bond direction. For separately modeled positive
+`PART`s, each hydrogen inherits its parent's part and occupancy; atoms in
+mutually exclusive parts do not count as clashes. It skips existing H/HFIX,
+ambiguous protonation, and ambiguous disorder. It uses X-ray bond lengths.
+If a residual-density map is displayed, new methyl groups rotate about their
+heavy-atom bond to maximize the combined density at the three H positions
+without introducing clashes. Without a usable map or a positive fit, they use
+the geometry-based orientation. Existing hydrogens do not move. Review the
+placements and cell contents before refining; the addition is a single undo step.
+
+**Remove H** removes explicit hydrogen and deuterium atoms and their
+hydrogen-only `AFIX` groups in one undoable edit. It leaves `HFIX` cards and
+the `SFAC`/`UNIT` composition unchanged.
+
 While dragging, the moiety is pulled towards residual density in a dedicated
 map in which only the dragged atoms' ADPs are softened, ISOR-like: an
 isotropic core of 0.9 × the structure's median U_eq plus half of each atom's
@@ -865,7 +883,9 @@ neither can drift away from the other:
   moving the text cursor onto an atom highlights it in 3D.
 - **Refine (SHELXL)** runs on the current text **in the background** — the GUI
   never waits for SHELXL — and loads the refined `.res` back into both views as
-  one undo step. While it runs, the text is read-only and drags, undo/redo and
+  one undo step. **Ctrl-click** adds `ANIS` to that run's input,
+  refining all non-hydrogen atoms anisotropically.
+  While it runs, the text is read-only and drags, undo/redo and
   Save Model are disabled, because the result replaces the model it was started
   on. Any residual-density map is dropped afterwards, because it was computed
   from the pre-refinement *F*c.
