@@ -95,8 +95,7 @@ class SymmetryElement:
             return float(string)
         except ValueError:
             if '/' in string:
-                string = string.replace('/', './') + '.'
-                return eval(f'{string}')
+                return float(Fraction(string))
 
     def _partition(self, symm, char):
         parts = symm.partition(char)
