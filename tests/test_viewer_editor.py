@@ -263,22 +263,38 @@ def test_a_drag_survives_pending_text_that_renumbers_atoms(viewer):
 
 def test_clicking_an_atom_scrolls_the_editor_to_it(viewer):
     document = viewer.edit_session.document
+    viewer.render_widget.select_atoms({'C4'})
     viewer.render_widget.atomClicked.emit('C4')
     assert viewer.editor.editor.textCursor().blockNumber() == document.line_of_atom('C4')
 
 
-def test_the_text_cursor_highlights_the_atom_in_3d(viewer):
-    viewer.editor.atom_selected.emit('C4')
+def test_unselecting_in_3d_removes_the_editor_highlight(viewer):
+    render = viewer.render_widget
+    render.select_atoms({'C4'})
+    render.atomClicked.emit('C4')
+
+    # A Ctrl-click that unselects another atom leaves the marking alone.
+    render.atomClicked.emit('N1')
+    render.selectionChanged.emit()
+    assert len(viewer.editor.editor.extraSelections()) == 1
+
+    render.select_atoms(None)
+    render.selectionChanged.emit()
+    assert viewer.editor.editor.extraSelections() == []
+
+
+def test_the_editor_selection_highlights_the_atoms_in_3d(viewer):
+    viewer.editor.atoms_selected.emit(['C4'])
     assert viewer.render_widget.selected_atoms == {'C4'}
 
-    viewer.editor.atom_selected.emit('N1')
-    assert viewer.render_widget.selected_atoms == {'N1'}
+    viewer.editor.atoms_selected.emit(['N1', 'C4'])
+    assert viewer.render_widget.selected_atoms == {'N1', 'C4'}
 
 
-def test_selection_sync_does_not_loop(viewer):
+def test_clicking_in_3d_does_not_echo_back(viewer):
     """``jump_to_atom`` must not echo back as another selection."""
     seen = []
-    viewer.editor.atom_selected.connect(seen.append)
+    viewer.editor.atoms_selected.connect(seen.append)
     viewer.render_widget.atomClicked.emit('C4')
     assert seen == []
 

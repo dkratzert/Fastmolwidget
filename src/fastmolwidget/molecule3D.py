@@ -406,6 +406,8 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
 
     atomClicked = QtCore.Signal(str)
     bondClicked = QtCore.Signal(str, str)
+    #: A mouse click changed which atoms or bonds are selected.
+    selectionChanged = QtCore.Signal()
     #: Emitted after loading with the frozenset of disorder parts present.
     partsChanged = QtCore.Signal(object)
     #: Emitted when the residual-density contour level changes.
@@ -2669,6 +2671,7 @@ class MoleculeWidget3D(DisorderDragMixin, ModelSourceMixin, _WidgetBase):  # typ
         if changed:
             self._build_geometry()
             self.update()
+            self.selectionChanged.emit()
 
     def _handle_middle_click(self, event: QtGui.QMouseEvent) -> None:
         """Centre the view on the atom under the cursor (no-op if nothing hit).

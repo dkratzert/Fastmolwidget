@@ -66,7 +66,7 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
         # ── SHELX text editor ────────────────────────────────────────────────
         self._editor = ShelxEditorWidget()
         editor_font = QtGui.QFont(self._editor.editor.font())
-        editor_font.setPointSize(editor_font.pointSize() + 4)
+        #editor_font.setPointSize(editor_font.pointSize() + 4)
         self._editor.editor.setFont(editor_font)
         # Nothing is loaded yet, so there is no document to edit.
         self._editor.setEnabled(False)
@@ -150,11 +150,11 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
         self._update_edit_controls()
 
         # Selection is shared: clicking an atom scrolls the editor to its
-        # line, and moving the text cursor onto an atom highlights it in 3-D.
-        # Neither direction echoes back (jump_to_atom suppresses
-        # atom_selected, select_atoms emits nothing).
-        self._render_widget.atomClicked.connect(self._editor.jump_to_atom)
-        self._editor.atom_selected.connect(self._on_editor_atom_selected)
+        # line, and the editor's "Select …" context menu highlights atoms in
+        # 3-D. Neither direction echoes back.
+        self._render_widget.atomClicked.connect(self._on_atom_clicked)
+        self._render_widget.selectionChanged.connect(self._sync_editor_highlight)
+        self._editor.atoms_selected.connect(self._on_editor_atoms_selected)
 
         # SHELXL runs in the background (the editor starts it on a worker
         # thread); its console output appears live in a collapsible panel
@@ -380,8 +380,17 @@ class MoleculeViewer3DWidget(DensityControlsMixin, QtWidgets.QWidget):
         else:
             self.redo()
 
-    def _on_editor_atom_selected(self, name: str) -> None:
-        self._render_widget.select_atoms({name})
+    def _on_atom_clicked(self, name: str) -> None:
+        # A Ctrl-click that unselects an atom must not jump to it.
+        if name in self._render_widget.selected_atoms:
+            self._editor.jump_to_atom(name)
+
+    def _sync_editor_highlight(self) -> None:
+        self._editor.retain_highlight(self._render_widget.selected_atoms)
+
+    def _on_editor_atoms_selected(self, names: list[str]) -> None:
+        self._render_widget.select_atoms(names)
+        self._sync_editor_highlight()
 
     def _on_refine_started(self) -> None:
         # A pending live-apply would change the model under SHELXL's feet
