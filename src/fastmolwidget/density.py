@@ -544,7 +544,9 @@ def _shelx_spacegroup(shx) -> gemmi.SpaceGroup | None:
         for vector in centring
     ]
 
-    ops: list[gemmi.Op] = []
+    # Keyed by triplet, because the cards may already contain the centred
+    # operations and gemmi cannot identify a group with duplicates.
+    ops: dict[str, gemmi.Op] = {}
     for op in base:
         for shift in shifts:
             translated = gemmi.Op(op.triplet())
@@ -552,9 +554,9 @@ def _shelx_spacegroup(shx) -> gemmi.SpaceGroup | None:
                 (value + offset) % denominator
                 for value, offset in zip(op.tran, shift)
             ]
-            ops.append(translated)
+            ops[translated.triplet()] = translated
 
-    group = gemmi.GroupOps(ops)
+    group = gemmi.GroupOps(list(ops.values()))
     if latt > 0:  # positive LATT => centrosymmetric
         group.add_inversion()
     group.add_missing_elements()

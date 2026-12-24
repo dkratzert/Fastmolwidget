@@ -82,6 +82,22 @@ def test_shelx_structure_basics(shelx_structure):
     assert shelx_structure.cell.gamma == pytest.approx(120.0)
 
 
+@pytest.mark.parametrize('latt, symm, expected', [
+    (7, [], 'C -1'),
+    (7, ['-X, Y, 0.5-Z'], 'C 1 2/c 1'),
+    (-4, ['-X, -Y, Z', '0.25-X, 0.25+Y, 0.25+Z', '0.25+X, 0.25-Y, 0.25+Z'], 'F d d 2'),
+])
+def test_shelx_centred_space_groups(latt, symm, expected):
+    from shelxfile import Shelxfile
+
+    shx = Shelxfile()
+    shx.read_string('\n'.join(['TITL t', 'CELL 0.71 10 11 12 90 90 90', 'ZERR 1 0 0 0 0 0 0', f'LATT {latt}',
+                               *[f'SYMM {card}' for card in symm], 'SFAC C', 'UNIT 1', 'FVAR 1',
+                               'C1 1 0.1 0.2 0.3 11.0 0.05', 'HKLF 4', 'END']))
+
+    assert small_structure_from_shelx(shx).spacegroup.xhm() == expected
+
+
 def test_shelx_structure_sets_cell_images(shelx_structure):
     """gemmi reads the symmetry for SF summation from the UnitCell."""
     assert len(shelx_structure.cell.images) == 5
